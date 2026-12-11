@@ -177,6 +177,7 @@ pub enum AnalysisType {
 pub enum PostVersion {
     V9601, // HSPICE 9601, f32 values
     V2001, // HSPICE 2001, f64 values
+    V2013, // HSPICE 2013, f64 scale, f32 signals and sweep values
 }
 ```
 
@@ -226,12 +227,15 @@ pub struct DataChunk {
     pub chunk_index: usize,
     pub time_range: (f64, f64),
     pub data: HashMap<String, VectorData>,
+    pub sweep_index: usize,
+    pub sweep_value: Option<f64>,
 }
 ```
 
 `time_range` is the range of the scale vector; for AC and DC files it is a
-frequency or sweep range. Streaming currently stops at the first data-table
-end marker, so use `read()` for all tables in a parameter sweep.
+frequency or sweep range. Streaming covers every table of a parameter sweep; a
+chunk never spans two tables, and `sweep_index`/`sweep_value` identify its
+table. Signals excluded by `read_stream_signals` are not decoded.
 
 ## Complete Example
 
@@ -277,5 +281,7 @@ fn main() -> hspice_core::Result<()> {
 | ------ | ---- | ----- | ----- |
 | HSPICE 9007/9601 binary | Yes | 9601 output | `f32`, `.trN` / `.acN` / `.swN` |
 | HSPICE 2001 binary | Yes | Yes | `f64`, `.trN` / `.acN` / `.swN` |
+| HSPICE 2013 binary | Yes | Yes | `f64` scale, `f32` signals |
+| HSPICE ASCII (`POST=2`) | Yes | No | 9601/2001 field widths |
 | SPICE3 raw binary | Yes | Yes | Little-endian `f64` |
 | SPICE3 raw ASCII | Yes | No | `Values:` input |

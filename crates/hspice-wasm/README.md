@@ -106,4 +106,4 @@ wasm-pack build --target web
 
 ## License
 
-MIT
+Apache-2.0

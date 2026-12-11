@@ -101,6 +101,9 @@ impl<'a> SignalValues<'a> {
 pub struct ChunkView<'a> {
     pub chunk_index: usize,
     pub time_range: [f64; 2],
+    pub sweep_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sweep_value: Option<f64>,
     pub data: BTreeMap<&'a str, SignalValues<'a>>,
 }
 
@@ -114,6 +117,8 @@ impl<'a> ChunkView<'a> {
         ChunkView {
             chunk_index: c.chunk_index,
             time_range: [c.time_range.0, c.time_range.1],
+            sweep_index: c.sweep_index,
+            sweep_value: c.sweep_value,
             data,
         }
     }

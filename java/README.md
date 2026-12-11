@@ -12,16 +12,16 @@ Java API for parsing HSPICE and SPICE3/ngspice waveform files using JNA (Java Na
 
 ### GitHub Release
 
-Download and extract `hspice-java-1.5.0.zip`, then install its JAR and POM into
+Download and extract `hspice-java-2.0.0.zip`, then install its JAR and POM into
 the local Maven repository:
 
 ```bash
 mvn install:install-file \
-  -Dfile=hspice-parser-1.5.0.jar \
+  -Dfile=hspice-parser-2.0.0.jar \
   -DpomFile=pom.xml
 ```
 
-Also download the matching `hspice-ffi-1.5.0-<target>` archive and put its
+Also download the matching `hspice-ffi-2.0.0-<target>` archive and put its
 dynamic library on the JNA library path. GitHub Releases do not publish the Java
 artifact to Maven Central.
 
@@ -43,7 +43,7 @@ mvn clean package
 <dependency>
     <groupId>com.hspice</groupId>
     <artifactId>hspice-parser</artifactId>
-    <version>1.5.0</version>
+    <version>2.0.0</version>
 </dependency>
 ```
 
@@ -147,4 +147,4 @@ java -Djna.library.path=/path/to/lib -jar myapp.jar
 
 ## License
 
-MIT License
+Apache License 2.0

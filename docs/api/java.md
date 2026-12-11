@@ -19,7 +19,7 @@ After extracting the Java ZIP:
 
 ```bash
 mvn install:install-file \
-  -Dfile=hspice-parser-1.5.0.jar \
+  -Dfile=hspice-parser-2.0.0.jar \
   -DpomFile=pom.xml
 ```
 
@@ -29,7 +29,7 @@ Then add it to the application:
 <dependency>
     <groupId>com.hspice</groupId>
     <artifactId>hspice-parser</artifactId>
-    <version>1.5.0</version>
+    <version>2.0.0</version>
 </dependency>
 ```
 

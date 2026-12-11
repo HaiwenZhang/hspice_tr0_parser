@@ -2,7 +2,7 @@
 
 ## Trigger
 
-Push a version tag such as `v1.5.0`. The `Build and Release` workflow validates
+Push a version tag such as `v2.0.0`. The `Build and Release` workflow validates
 that the tag matches the Cargo workspace, Python package, WASM package, and
 Java project versions before building anything.
 

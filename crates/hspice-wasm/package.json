@@ -1,6 +1,6 @@
 {
   "name": "hspice-wasm",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "description": "High-performance HSPICE waveform file parser for JavaScript/TypeScript",
   "main": "hspice_wasm.js",
   "types": "hspice_wasm.d.ts",
@@ -22,7 +22,7 @@
     "webassembly"
   ],
   "author": "Haiwen Zhang",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/haiwen/hspice_tr0_parser"

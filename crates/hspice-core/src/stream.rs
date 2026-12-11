@@ -7,15 +7,17 @@ use std::path::Path;
 use memmap2::Mmap;
 use tracing::{info, instrument, trace};
 
-use crate::block_reader::BlockReader;
-use crate::data_builder::DataTableBuilder;
-use crate::parser::{parse_header_only, HeaderMetadata};
-use crate::types::{DataTable, PostVersion, Result, VectorData, WaveformError, COMPLEX_VAR};
+use crate::data_builder::{DataTableBuilder, TableLayout, TablePart};
+use crate::data_source::{warn_missing_end_marker, DataCursor, DataEncoding};
+use crate::parser::{parse_header_from_bytes, HeaderMetadata};
+use crate::types::{PostVersion, Result, VectorData, WaveformError, COMPLEX_VAR};
 
 /// Default minimum number of points returned in each chunk.
 pub const DEFAULT_CHUNK_SIZE: usize = 10_000;
 
 /// One column-major data chunk from a streaming reader.
+///
+/// A chunk never spans two sweep tables.
 #[derive(Debug, Clone)]
 pub struct DataChunk {
     /// Zero-based chunk index.
@@ -24,6 +26,10 @@ pub struct DataChunk {
     pub time_range: (f64, f64),
     /// Scale and selected signal vectors, keyed by name.
     pub data: HashMap<String, VectorData>,
+    /// Zero-based index of the sweep table this chunk belongs to.
+    pub sweep_index: usize,
+    /// Sweep parameter value of that table, if the file is swept.
+    pub sweep_value: Option<f64>,
 }
 
 /// Header metadata exposed without decoding waveform samples.
@@ -41,19 +47,28 @@ pub struct StreamMetadata {
     pub post_version: PostVersion,
     /// Whether signal values are complex.
     pub is_complex: bool,
+    /// Sweep parameter name, if the file is swept.
+    pub sweep_param: Option<String>,
+    /// Number of sweep tables declared by the header.
+    pub num_sweeps: usize,
 }
 
 /// Incremental reader that decodes blocks directly into final column vectors.
+///
+/// Signals excluded by [`with_signals`](Self::with_signals) are skipped during
+/// decoding rather than decoded and discarded.
 pub struct HspiceStreamReader {
     mmap: Mmap,
     data_start: usize,
-    data_position: usize,
+    encoding: DataEncoding,
+    cursor: DataCursor,
     metadata: HeaderMetadata,
+    layout: TableLayout,
+    table_count: usize,
     min_chunk_size: usize,
     current_chunk: usize,
     signal_filter: Option<HashSet<String>>,
     finished: bool,
-    num_complex_signals: usize,
     builder: DataTableBuilder,
 }
 
@@ -74,14 +89,16 @@ impl HspiceStreamReader {
             trace!(%error, "Could not set sequential mapping advice");
         }
 
-        let (metadata, data_start) = parse_header_only(&mmap)?;
+        let (metadata, data_start, encoding) = parse_header_from_bytes(&mmap)?;
         let min_chunk_size = min_chunk_size.max(1);
-        let num_complex_signals = Self::complex_signal_count(&metadata)?;
-        let builder = Self::new_builder(&metadata, num_complex_signals, min_chunk_size);
+        let layout = metadata.table_layout()?;
+        let table_count = metadata.table_count()?;
+        let builder = DataTableBuilder::new(layout, None, table_count, min_chunk_size);
 
         info!(
             signals = metadata.names.len(),
             scale = %metadata.scale_name,
+            ?encoding,
             chunk_size = min_chunk_size,
             "Stream reader opened"
         );
@@ -89,21 +106,25 @@ impl HspiceStreamReader {
         Ok(Self {
             mmap,
             data_start,
-            data_position: data_start,
+            encoding,
+            cursor: DataCursor::new(encoding, metadata.post_version, data_start),
             metadata,
+            layout,
+            table_count,
             min_chunk_size,
             current_chunk: 0,
             signal_filter: None,
             finished: false,
-            num_complex_signals,
             builder,
         })
     }
 
-    /// Restricts returned chunks to the requested signals.
+    /// Restricts returned chunks to the requested signals and restarts
+    /// iteration. Unselected signals are not decoded.
     #[must_use]
     pub fn with_signals(mut self, signals: Vec<String>) -> Self {
         self.signal_filter = Some(signals.into_iter().collect());
+        self.reset();
         self
     }
 
@@ -117,94 +138,46 @@ impl HspiceStreamReader {
             signal_names: self.metadata.names.clone(),
             post_version: self.metadata.post_version,
             is_complex: self.metadata.var_type == COMPLEX_VAR,
+            sweep_param: self.metadata.sweep_name.clone(),
+            num_sweeps: self.table_count,
         }
     }
 
     /// Resets iteration to the first data block without reparsing the header.
     pub fn reset(&mut self) {
-        self.data_position = self.data_start;
+        self.cursor = DataCursor::new(self.encoding, self.metadata.post_version, self.data_start);
         self.current_chunk = 0;
         self.finished = false;
-        self.builder = Self::new_builder(
-            &self.metadata,
-            self.num_complex_signals,
-            self.min_chunk_size,
-        );
+        self.builder = self.new_builder();
     }
 
-    fn complex_signal_count(metadata: &HeaderMetadata) -> Result<usize> {
-        if metadata.var_type == COMPLEX_VAR {
-            usize::try_from(metadata.num_variables - 1).map_err(|_| {
-                WaveformError::FormatError(format!(
-                    "invalid complex variable count: {}",
-                    metadata.num_variables
-                ))
-            })
-        } else {
-            Ok(0)
-        }
-    }
-
-    fn new_builder(
-        metadata: &HeaderMetadata,
-        num_complex_signals: usize,
-        capacity: usize,
-    ) -> DataTableBuilder {
+    fn new_builder(&self) -> DataTableBuilder {
+        let selection = self.signal_filter.as_ref().map(|filter| {
+            std::iter::once(true)
+                .chain(self.metadata.names.iter().map(|name| filter.contains(name)))
+                .collect::<Vec<_>>()
+        });
         DataTableBuilder::new(
-            metadata.post_version,
-            metadata.num_vectors,
-            num_complex_signals,
-            metadata.sweep_name.is_some(),
-            capacity,
+            self.layout,
+            selection.as_deref(),
+            self.table_count,
+            self.min_chunk_size,
         )
     }
 
-    /// Reads and decodes one complete record block without a temporary value buffer.
-    fn read_one_block(&mut self) -> Result<bool> {
-        if self.finished || self.data_position >= self.mmap.len() {
-            self.finished = true;
-            return Ok(false);
-        }
-
-        let (consumed, is_end) = {
-            let data = &self.mmap[self.data_position..];
-            let mut reader = BlockReader::new(data, self.metadata.post_version);
-            let Some(block) = reader.next_raw_block()? else {
-                self.finished = true;
-                return Ok(false);
-            };
-            self.builder
-                .push_raw_block(block.bytes, block.endian, block.is_end);
-            (reader.bytes_consumed(), block.is_end)
-        };
-
-        self.data_position = self
-            .data_position
-            .checked_add(consumed)
-            .ok_or_else(|| WaveformError::FormatError("data position overflow".into()))?;
-        self.finished = is_end;
-        Ok(true)
-    }
-
-    fn should_include_signal(&self, name: &str) -> bool {
-        self.signal_filter
-            .as_ref()
-            .is_none_or(|filter| filter.contains(name))
-    }
-
-    fn build_chunk(&self, table: DataTable) -> Result<DataChunk> {
-        let mut vectors = table.vectors.into_iter();
+    fn build_chunk(&self, part: TablePart) -> Result<DataChunk> {
+        let mut vectors = part.vectors.into_iter();
         let scale = vectors
             .next()
+            .flatten()
             .ok_or_else(|| WaveformError::FormatError("chunk has no scale vector".into()))?;
         let time_range = match &scale {
             VectorData::Real(values) => {
-                let first = values.first().ok_or_else(|| {
-                    WaveformError::FormatError("chunk scale vector is empty".into())
-                })?;
-                let last = values.last().ok_or_else(|| {
-                    WaveformError::FormatError("chunk scale vector is empty".into())
-                })?;
+                let (Some(first), Some(last)) = (values.first(), values.last()) else {
+                    return Err(WaveformError::FormatError(
+                        "chunk scale vector is empty".into(),
+                    ));
+                };
                 (*first, *last)
             }
             VectorData::Complex(_) => {
@@ -217,7 +190,7 @@ impl HspiceStreamReader {
         let mut data = HashMap::with_capacity(self.metadata.names.len() + 1);
         data.insert(self.metadata.scale_name.clone(), scale);
         for (name, vector) in self.metadata.names.iter().zip(vectors) {
-            if self.should_include_signal(name) {
+            if let Some(vector) = vector {
                 data.insert(name.clone(), vector);
             }
         }
@@ -226,7 +199,36 @@ impl HspiceStreamReader {
             chunk_index: self.current_chunk,
             time_range,
             data,
+            sweep_index: part.sweep_index,
+            sweep_value: part.sweep_value,
         })
+    }
+
+    /// Returns the next non-empty part to emit, reading data as needed.
+    fn next_part(&mut self) -> Result<Option<TablePart>> {
+        loop {
+            if let Some(part) = self.builder.pop_completed() {
+                if part.len() > 0 {
+                    return Ok(Some(part));
+                }
+                continue;
+            }
+            if self.finished {
+                let part = self.builder.take_current(0);
+                return Ok((part.len() > 0).then_some(part));
+            }
+            if self.builder.current_len() >= self.min_chunk_size {
+                return Ok(Some(self.builder.take_current(self.min_chunk_size)));
+            }
+
+            let more = self.cursor.feed(&self.mmap, &mut self.builder)?;
+            if self.builder.is_done() {
+                self.finished = true;
+            } else if !more {
+                self.finished = true;
+                warn_missing_end_marker(&self.builder, self.table_count);
+            }
+        }
     }
 }
 
@@ -234,33 +236,16 @@ impl Iterator for HspiceStreamReader {
     type Item = Result<DataChunk>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.finished && self.builder.is_empty() {
-            return None;
-        }
-
-        while self.builder.len() < self.min_chunk_size && !self.finished {
-            match self.read_one_block() {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    self.finished = true;
-                    return Some(Err(error));
-                }
+        let part = match self.next_part() {
+            Ok(Some(part)) => part,
+            Ok(None) => return None,
+            Err(error) => {
+                self.finished = true;
+                self.builder = self.new_builder();
+                return Some(Err(error));
             }
-        }
-
-        if self.builder.is_empty() {
-            if self.finished && self.builder.trailing_value_count() > 0 {
-                trace!(
-                    trailing_values = self.builder.trailing_value_count(),
-                    "Ignored incomplete final row"
-                );
-            }
-            return None;
-        }
-
-        let table = self.builder.take_table(self.min_chunk_size);
-        let chunk = match self.build_chunk(table) {
+        };
+        let chunk = match self.build_chunk(part) {
             Ok(chunk) => chunk,
             Err(error) => {
                 self.finished = true;
@@ -269,6 +254,7 @@ impl Iterator for HspiceStreamReader {
         };
         trace!(
             chunk = self.current_chunk,
+            sweep = chunk.sweep_index,
             points = chunk.data.values().next().map_or(0, VectorData::len),
             time_start = chunk.time_range.0,
             time_end = chunk.time_range.1,

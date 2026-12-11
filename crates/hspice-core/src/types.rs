@@ -26,6 +26,7 @@ pub const VECTOR_DESCRIPTION_START_POSITION: usize = 256;
 pub const POST_STRING11: &str = "9007";
 pub const POST_STRING12: &str = "9601";
 pub const POST_STRING21: &str = "2001";
+pub const POST_STRING22: &str = "2013";
 
 pub const FREQUENCY_TYPE: i32 = 2;
 pub const COMPLEX_VAR: i32 = 1;
@@ -35,6 +36,9 @@ pub const REAL_VAR: i32 = 0;
 pub const END_MARKER_9601: f32 = 1.0e30_f32;
 /// End-of-data marker for 2001 format
 pub const END_MARKER_2001: f64 = 1.0e+30_f64;
+/// Values at or above this threshold are treated as HSPICE end-of-table
+/// markers. It tolerates writers that round the nominal `1e30` marker.
+pub(crate) const END_MARKER_THRESHOLD: f64 = 9.0e29;
 
 // ============================================================================
 // Enums
@@ -73,6 +77,39 @@ pub enum PostVersion {
     V9601,
     /// 2001 format: 8-byte float64 (double precision)
     V2001,
+    /// 2013 format: float64 scale values and end markers, float32 signal
+    /// values and sweep values
+    V2013,
+}
+
+impl PostVersion {
+    /// Size in bytes of a signal value.
+    #[must_use]
+    pub const fn value_size(self) -> usize {
+        match self {
+            Self::V9601 | Self::V2013 => 4,
+            Self::V2001 => 8,
+        }
+    }
+
+    /// Size in bytes of a scale (independent variable) value.
+    #[must_use]
+    pub const fn scale_size(self) -> usize {
+        match self {
+            Self::V9601 => 4,
+            Self::V2001 | Self::V2013 => 8,
+        }
+    }
+
+    /// Four-character version string stored in the file header.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V9601 => "9601",
+            Self::V2001 => "2001",
+            Self::V2013 => "2013",
+        }
+    }
 }
 
 /// Analysis/simulation type
@@ -97,11 +134,18 @@ impl AnalysisType {
     /// Infer analysis type from file extension
     #[must_use]
     pub fn from_extension(ext: &str) -> Self {
-        if ext.eq_ignore_ascii_case("tr0") {
+        // HSPICE numbers outputs per .ALTER run: .tr0, .tr1, ..., .tr10, ...
+        let (Some(prefix), Some(index)) = (ext.get(..2), ext.get(2..)) else {
+            return Self::Unknown;
+        };
+        if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Self::Unknown;
+        }
+        if prefix.eq_ignore_ascii_case("tr") {
             Self::Transient
-        } else if ext.eq_ignore_ascii_case("ac0") {
+        } else if prefix.eq_ignore_ascii_case("ac") {
             Self::AC
-        } else if ext.eq_ignore_ascii_case("sw0") {
+        } else if prefix.eq_ignore_ascii_case("sw") {
             Self::DC
         } else {
             Self::Unknown

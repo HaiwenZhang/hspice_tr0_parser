@@ -2,10 +2,11 @@
 
 ## Overview
 
-The streaming API reads HSPICE binary records incrementally and returns
-column-oriented chunks without constructing a complete `WaveformResult`.
-It supports 9601 (`f32`) and 2001 (`f64`) files, real and AC complex data, and
-both little- and big-endian input.
+The streaming API reads HSPICE binary records (or ASCII post-format lines)
+incrementally and returns column-oriented chunks without constructing a
+complete `WaveformResult`. It supports 9601 (`f32`), 2001 (`f64`), and 2013
+(mixed precision) files, ASCII files, real and AC complex data, every table of
+a parameter sweep, and both little- and big-endian input.
 
 SPICE3 raw files are not supported by this API; use `read_raw()` for those.
 
@@ -27,7 +28,8 @@ column vectors.
 
 `chunk_size` is a minimum target, not a strict maximum. The reader consumes
 whole HSPICE records until it has at least that many points, so a returned chunk
-can be larger. Values smaller than 1 are normalized to 1.
+can be larger. Values smaller than 1 are normalized to 1. The last chunk of a
+sweep table can be smaller, because a chunk never spans two tables.
 
 ## Rust API
 
@@ -71,8 +73,9 @@ The public constructors are:
 | `HspiceStreamReader::open(path, chunk_size)` | Direct constructor |
 
 `metadata()` returns `StreamMetadata` with the title, date, scale name, signal
-names, POST version, and complex-data flag. `reset()` restarts at the first data
-record without reparsing the header.
+names, POST version, complex-data flag, sweep parameter, and number of sweep
+tables. `reset()` restarts at the first data record without reparsing the
+header.
 
 ### `DataChunk`
 
@@ -81,16 +84,19 @@ pub struct DataChunk {
     pub chunk_index: usize,
     pub time_range: (f64, f64),
     pub data: HashMap<String, VectorData>,
+    pub sweep_index: usize,
+    pub sweep_value: Option<f64>,
 }
 ```
 
 Despite the historical field name `time_range`, the pair contains the first
 and last values of the scale vector. For AC and DC files, those values are a
-frequency or sweep range rather than time.
+frequency or sweep range rather than time. `sweep_index` identifies the sweep
+table (0 for unswept files) and `sweep_value` holds its parameter value.
 
 The scale vector is always present in `data`. A signal filter applies only to
-dependent signals; it reduces returned data but all source columns still have
-to be decoded.
+dependent signals, and unselected columns are skipped during decoding rather
+than decoded and discarded.
 
 ## Python API
 
@@ -115,7 +121,8 @@ from hspice_tr0_parser import stream
 assert list(stream("missing.tr0")) == []
 ```
 
-Each Python chunk is a dictionary with `chunk_index`, `time_range`, and a
+Each Python chunk is a dictionary with `chunk_index`, `time_range`,
+`sweep_index`, `sweep_value` (`None` when unswept), and a
 `data` dictionary containing NumPy arrays. Real vectors use `float64`; complex
 vectors use `complex128`.
 
@@ -147,17 +154,19 @@ real and imaginary components are required.
 
 ## Boundaries and Limitations
 
-- Peak decoded-data memory scales with the current chunk and number of source
-  columns rather than the total file size. The OS can page the read-only memory
-  map as needed.
-- Rows that cross record boundaries are preserved in an internal partial-row
+- Peak decoded-data memory scales with the current chunk and the number of
+  selected columns rather than the total file size. The OS can page the
+  read-only memory map as needed.
+- Rows and values that cross record boundaries are preserved in an internal
   buffer.
-- The current iterator stops at the first HSPICE end marker. For a parameter
-  sweep containing multiple data tables, use `read()` to retrieve every table.
-- A malformed trailing partial row is ignored after trace-level diagnostics.
+- End markers are recognized at row boundaries, so a record may end one sweep
+  table and start the next.
+- If the data ends before the final end marker, the complete rows are returned
+  and a warning is logged.
 
 ## Verification
 
 The Rust and Python suites compare streamed point counts, ranges, and values
-against full reads and exercise 9601 transient, 2001 transient, 9601 AC, and
-9601 DC fixtures. See [HOWTOTEST.md](HOWTOTEST.md) for current commands.
+against full reads and exercise 9601 transient, 2001 transient, 9601 AC,
+9601 DC, 2013 DC sweep, and ASCII DC sweep fixtures. See
+[HOWTOTEST.md](HOWTOTEST.md) for current commands.

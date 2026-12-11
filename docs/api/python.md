@@ -13,7 +13,7 @@ Download the `cp312-abi3` wheel matching the host from a GitHub Release. The
 same wheel works with CPython 3.12, 3.13, and 3.14:
 
 ```bash
-python -m pip install ./hspicetr0parser-1.5.0-cp312-abi3-<platform>.whl
+python -m pip install ./hspicetr0parser-2.0.0-cp312-abi3-<platform>.whl
 ```
 
 To build from source instead:
@@ -94,7 +94,7 @@ success = convert_to_raw('simulation.tr0', 'output.raw')
 Convert a SPICE3/ngspice binary or ASCII raw file to HSPICE. Use `.trN` for
 transient, `.acN` for AC, and `.swN` for DC output. Version `9601` is the
 compatibility-oriented default and stores `float32`; version `2001` stores
-`float64`.
+`float64`; version `2013` stores a `float64` scale and `float32` signals.
 
 ```python
 from hspicetr0parser import convert_raw_to_hspice
@@ -118,6 +118,7 @@ from hspicetr0parser import stream
 
 for chunk in stream('large_file.tr0', chunk_size=50000):
     print(f"Chunk {chunk['chunk_index']}: {chunk['time_range']}")
+    print(chunk['sweep_index'], chunk['sweep_value'])  # sweep table of this chunk
     data = chunk['data']  # dict of signal_name -> numpy array
 ```
 
@@ -301,6 +302,8 @@ if hspicetr0parser.convert_raw_to_hspice(
 | ------ | ---- | ----- |
 | HSPICE 9007/9601 binary (`.trN`, `.acN`, `.swN`) | Yes | 9601 output |
 | HSPICE 2001 binary (`.trN`, `.acN`, `.swN`) | Yes | Yes |
+| HSPICE 2013 binary (`.trN`, `.acN`, `.swN`) | Yes | Yes |
+| HSPICE ASCII, `.OPTION POST=2` | Yes | No |
 | SPICE3 raw binary | Yes | Yes, from HSPICE via `convert_to_raw` |
 | SPICE3 raw ASCII | Yes | No |
 

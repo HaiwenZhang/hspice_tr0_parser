@@ -21,7 +21,9 @@ const NAME_ALIGNMENT: usize = 16;
 /// The generated file uses little-endian records and the same fixed-width
 /// header layout and 8192-byte data records found in the files under
 /// `example/`. `V9601` stores scalar values as `f32`; `V2001` stores them as
-/// `f64`.
+/// `f64`. `V2013` stores the scale as `f64` and signals and sweep values as
+/// `f32`; its records hold whole rows and the end marker gets its own record,
+/// as HSPICE writes them.
 ///
 /// # Errors
 ///
@@ -244,21 +246,22 @@ fn validate_tables(
                     "table {table_index} is missing its sweep value"
                 ))
             })?;
-            validate_scalar(sweep_value, post_version)?;
+            validate_scalar(sweep_value, post_version, ScalarKind::Value)?;
         }
 
         for (vector_index, vector) in table.vectors.iter().enumerate() {
+            let kind = ScalarKind::for_vector(vector_index);
             match vector {
                 VectorData::Real(values) => {
                     for &value in values {
-                        validate_scalar(value, post_version)?;
+                        validate_scalar(value, post_version, kind)?;
                     }
                 }
                 VectorData::Complex(values) => {
                     for value in values {
-                        validate_scalar(value.re, post_version)?;
+                        validate_scalar(value.re, post_version, kind)?;
                         if analysis == AnalysisType::AC && vector_index > 0 {
-                            validate_scalar(value.im, post_version)?;
+                            validate_scalar(value.im, post_version, kind)?;
                         } else if value.im != 0.0 {
                             return Err(WaveformError::FormatError(format!(
                                 "complex value in table {table_index} vector {vector_index} cannot be written as {analysis} data"
@@ -272,18 +275,43 @@ fn validate_tables(
     Ok(())
 }
 
-fn validate_scalar(value: f64, post_version: PostVersion) -> Result<()> {
+/// Role of a value, which selects its precision in the 2013 format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarKind {
+    /// Independent variable (scale) value.
+    Scale,
+    /// Signal or sweep value.
+    Value,
+}
+
+impl ScalarKind {
+    const fn for_vector(vector_index: usize) -> Self {
+        if vector_index == 0 {
+            Self::Scale
+        } else {
+            Self::Value
+        }
+    }
+
+    const fn is_f64(self, post_version: PostVersion) -> bool {
+        match self {
+            Self::Scale => post_version.scale_size() == 8,
+            Self::Value => post_version.value_size() == 8,
+        }
+    }
+}
+
+fn validate_scalar(value: f64, post_version: PostVersion, kind: ScalarKind) -> Result<()> {
     if !value.is_finite() {
         return Err(WaveformError::FormatError(format!(
             "HSPICE output requires finite values, found {value}"
         )));
     }
-    let representable = match post_version {
-        PostVersion::V9601 => {
-            let encoded = value as f32;
-            encoded.is_finite() && encoded < END_MARKER_9601
-        }
-        PostVersion::V2001 => value < END_MARKER_2001,
+    let representable = if kind.is_f64(post_version) {
+        value < END_MARKER_2001
+    } else {
+        let encoded = value as f32;
+        encoded.is_finite() && encoded < END_MARKER_9601
     };
     if !representable {
         return Err(WaveformError::FormatError(format!(
@@ -316,6 +344,7 @@ fn build_header(
     match post_version {
         PostVersion::V9601 => put_ascii(&mut header, 16, 8, "9601    ")?,
         PostVersion::V2001 => put_ascii(&mut header, 16, 8, "00002001")?,
+        PostVersion::V2013 => put_ascii(&mut header, 16, 8, "00002013")?,
     }
 
     put_truncated_ascii(&mut header, 24, 64, &result.title);
@@ -429,82 +458,113 @@ fn write_data_table<W: Write>(
     has_sweep: bool,
     post_version: PostVersion,
 ) -> Result<()> {
-    let mut payload = Vec::with_capacity(MAX_RECORD_BYTES);
+    let mut records = RecordWriter::new(post_version);
+    let mut row = Vec::new();
     if has_sweep {
-        push_scalar(
-            writer,
-            &mut payload,
-            table
-                .sweep_value
-                .ok_or_else(|| WaveformError::FormatError("missing sweep value".into()))?,
-            post_version,
-        )?;
+        let sweep_value = table
+            .sweep_value
+            .ok_or_else(|| WaveformError::FormatError("missing sweep value".into()))?;
+        records.encode(&mut row, sweep_value, ScalarKind::Value);
+        records.push_row(writer, &row)?;
     }
 
     for point_index in 0..table.len() {
+        row.clear();
         for (vector_index, vector) in table.vectors.iter().enumerate() {
+            let kind = ScalarKind::for_vector(vector_index);
+            let is_ac_signal = analysis == AnalysisType::AC && vector_index > 0;
             match vector {
                 VectorData::Real(values) => {
-                    push_scalar(writer, &mut payload, values[point_index], post_version)?;
-                    if analysis == AnalysisType::AC && vector_index > 0 {
-                        push_scalar(writer, &mut payload, 0.0, post_version)?;
+                    records.encode(&mut row, values[point_index], kind);
+                    if is_ac_signal {
+                        records.encode(&mut row, 0.0, kind);
                     }
                 }
                 VectorData::Complex(values) => {
                     let value = values[point_index];
-                    push_scalar(writer, &mut payload, value.re, post_version)?;
-                    if analysis == AnalysisType::AC && vector_index > 0 {
-                        push_scalar(writer, &mut payload, value.im, post_version)?;
+                    records.encode(&mut row, value.re, kind);
+                    if is_ac_signal {
+                        records.encode(&mut row, value.im, kind);
                     }
                 }
             }
         }
+        records.push_row(writer, &row)?;
     }
 
-    let marker = match post_version {
-        PostVersion::V9601 => f64::from(END_MARKER_9601),
-        PostVersion::V2001 => END_MARKER_2001,
-    };
-    push_scalar(writer, &mut payload, marker, post_version)?;
-    flush_data_record(writer, &mut payload, post_version)
+    records.finish_table(writer)
 }
 
-fn push_scalar<W: Write>(
-    writer: &mut W,
-    payload: &mut Vec<u8>,
-    value: f64,
+/// Packs encoded values into HSPICE data records.
+struct RecordWriter {
     post_version: PostVersion,
-) -> Result<()> {
-    let item_size = item_size(post_version);
-    if payload.len() + item_size > MAX_RECORD_BYTES {
-        flush_data_record(writer, payload, post_version)?;
-    }
-    match post_version {
-        PostVersion::V9601 => payload.extend_from_slice(&(value as f32).to_le_bytes()),
-        PostVersion::V2001 => payload.extend_from_slice(&value.to_le_bytes()),
-    }
-    if payload.len() == MAX_RECORD_BYTES {
-        flush_data_record(writer, payload, post_version)?;
-    }
-    Ok(())
+    payload: Vec<u8>,
 }
 
-fn flush_data_record<W: Write>(
-    writer: &mut W,
-    payload: &mut Vec<u8>,
-    post_version: PostVersion,
-) -> Result<()> {
-    if !payload.is_empty() {
-        write_record(writer, payload, item_size(post_version))?;
-        payload.clear();
+impl RecordWriter {
+    fn new(post_version: PostVersion) -> Self {
+        Self {
+            post_version,
+            payload: Vec::with_capacity(MAX_RECORD_BYTES),
+        }
     }
-    Ok(())
-}
 
-const fn item_size(post_version: PostVersion) -> usize {
-    match post_version {
-        PostVersion::V9601 => 4,
-        PostVersion::V2001 => 8,
+    fn encode(&self, out: &mut Vec<u8>, value: f64, kind: ScalarKind) {
+        if kind.is_f64(self.post_version) {
+            out.extend_from_slice(&value.to_le_bytes());
+        } else {
+            out.extend_from_slice(&(value as f32).to_le_bytes());
+        }
+    }
+
+    /// Appends one encoded row (or sweep value).
+    ///
+    /// 9601/2001 records are filled to exactly 8192 bytes, splitting rows like
+    /// HSPICE does. 2013 records hold whole rows so no mixed-precision row is
+    /// split across records.
+    fn push_row<W: Write>(&mut self, writer: &mut W, row: &[u8]) -> Result<()> {
+        if self.post_version == PostVersion::V2013 {
+            if !self.payload.is_empty() && self.payload.len() + row.len() > MAX_RECORD_BYTES {
+                self.flush(writer)?;
+            }
+            self.payload.extend_from_slice(row);
+            return Ok(());
+        }
+        let item_size = self.post_version.value_size();
+        for item in row.chunks_exact(item_size) {
+            self.payload.extend_from_slice(item);
+            if self.payload.len() == MAX_RECORD_BYTES {
+                self.flush(writer)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the end-of-table marker and flushes the table's last record.
+    fn finish_table<W: Write>(&mut self, writer: &mut W) -> Result<()> {
+        let mut marker = Vec::with_capacity(8);
+        if self.post_version == PostVersion::V2013 {
+            // HSPICE writes the f64 marker of a 2013 table in its own record.
+            self.flush(writer)?;
+            self.encode(&mut marker, END_MARKER_2001, ScalarKind::Scale);
+            write_record(writer, &marker, self.post_version.value_size())?;
+            return Ok(());
+        }
+        let marker_value = match self.post_version {
+            PostVersion::V9601 => f64::from(END_MARKER_9601),
+            _ => END_MARKER_2001,
+        };
+        self.encode(&mut marker, marker_value, ScalarKind::Value);
+        self.push_row(writer, &marker)?;
+        self.flush(writer)
+    }
+
+    fn flush<W: Write>(&mut self, writer: &mut W) -> Result<()> {
+        if !self.payload.is_empty() {
+            write_record(writer, &self.payload, self.post_version.value_size())?;
+            self.payload.clear();
+        }
+        Ok(())
     }
 }
 
@@ -528,7 +588,6 @@ fn write_record<W: Write>(writer: &mut W, payload: &[u8], item_size: usize) -> R
     writer.write_all(&byte_count.to_le_bytes())?;
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use num_complex::Complex64;

@@ -1,21 +1,22 @@
 //! Zero-copy HSPICE record-block reader.
 
+use std::io::ErrorKind;
+
 use crate::reader::MmapReader;
-use crate::types::{Endian, PostVersion, Result, WaveformError, END_MARKER_2001, END_MARKER_9601};
+use crate::types::{Endian, PostVersion, Result, WaveformError};
 
 /// Encoded values borrowed directly from a data block.
 pub(crate) struct RawBlock<'a> {
     pub bytes: &'a [u8],
     pub endian: Endian,
-    pub is_end: bool,
+    /// Whether the header item count equals `bytes.len() / item_size`.
+    pub count_matches: bool,
 }
 
 /// Reads record framing while leaving numeric decoding to the caller.
 pub(crate) struct BlockReader<'a> {
     reader: MmapReader<'a>,
     version: PostVersion,
-    /// Number of blocks read so far
-    block_count: usize,
 }
 
 impl<'a> BlockReader<'a> {
@@ -24,82 +25,36 @@ impl<'a> BlockReader<'a> {
         Self {
             reader: MmapReader::new(data),
             version,
-            block_count: 0,
         }
     }
 
-    /// Get item size in bytes
-    #[inline]
-    const fn item_size(&self) -> usize {
-        match self.version {
-            PostVersion::V9601 => 4,
-            PostVersion::V2001 => 8,
-        }
-    }
-
-    /// Read an encoded block without allocating or converting its values.
+    /// Reads one record without allocating or converting its values.
+    ///
+    /// Returns `None` at the end of the data, including when only a short run
+    /// of whitespace or NUL padding remains.
     pub(crate) fn next_raw_block(&mut self) -> Result<Option<RawBlock<'a>>> {
-        if self.reader.remaining() == 0 {
+        let rest = self.reader.remaining_bytes();
+        if rest.is_empty() || (rest.len() < 20 && rest.iter().all(|&b| is_padding(b))) {
             return Ok(None);
         }
 
-        let item_size = self.item_size();
-        let (num_items, trailer) = self.reader.read_block_header(item_size)?;
-        let bytes = self.reader.read_bytes(num_items * item_size)?;
+        let item_size = self.version.value_size();
+        let header = self.reader.read_block_header(item_size)?;
+        let bytes = self.reader.read_bytes(header.byte_count)?;
+        self.reader.read_block_trailer(header.trailer)?;
         let endian = self
             .reader
             .endian
             .ok_or_else(|| WaveformError::FormatError("missing endianness".into()))?;
 
-        let is_end = match (self.version, bytes.len()) {
-            (PostVersion::V9601, len) if len >= 4 => {
-                let start = len - 4;
-                endian.read_f32([
-                    bytes[start],
-                    bytes[start + 1],
-                    bytes[start + 2],
-                    bytes[start + 3],
-                ]) >= END_MARKER_9601
-            }
-            (PostVersion::V2001, len) if len >= 8 => {
-                let start = len - 8;
-                endian.read_f64([
-                    bytes[start],
-                    bytes[start + 1],
-                    bytes[start + 2],
-                    bytes[start + 3],
-                    bytes[start + 4],
-                    bytes[start + 5],
-                    bytes[start + 6],
-                    bytes[start + 7],
-                ]) >= END_MARKER_2001
-            }
-            _ => false,
-        };
+        let expected_count = header.byte_count / item_size;
+        let count_matches = usize::try_from(header.count_field) == Ok(expected_count);
 
-        self.reader.read_block_trailer(trailer)?;
-
-        self.block_count += 1;
         Ok(Some(RawBlock {
             bytes,
             endian,
-            is_end,
+            count_matches,
         }))
-    }
-
-    /// Get the number of blocks read
-    #[inline]
-    pub(crate) fn block_count(&self) -> usize {
-        self.block_count
-    }
-
-    /// Get format name (for debug output)
-    #[inline]
-    pub(crate) fn format_name(&self) -> &'static str {
-        match self.version {
-            PostVersion::V9601 => "f32",
-            PostVersion::V2001 => "f64",
-        }
     }
 
     /// Get the number of bytes consumed
@@ -109,22 +64,48 @@ impl<'a> BlockReader<'a> {
     }
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
+#[inline]
+const fn is_padding(byte: u8) -> bool {
+    matches!(byte, b'\n' | b'\r' | b' ' | b'\0')
+}
+
+/// Whether an error means the data ended inside a record.
+pub(crate) fn is_truncation(error: &WaveformError) -> bool {
+    matches!(error, WaveformError::IoError(io) if io.kind() == ErrorKind::UnexpectedEof)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_block_reader_format_name() {
-        // Verify format name is correct
-        let empty: &[u8] = &[];
-        let reader_9601 = BlockReader::new(empty, PostVersion::V9601);
-        assert_eq!(reader_9601.format_name(), "f32");
+    fn record(payload: &[u8], item_size: usize) -> Vec<u8> {
+        let size = payload.len() as i32;
+        let count = (payload.len() / item_size) as i32;
+        let mut bytes = Vec::new();
+        for value in [4, count, 4, size] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes
+    }
 
-        let reader_2001 = BlockReader::new(empty, PostVersion::V2001);
-        assert_eq!(reader_2001.format_name(), "f64");
+    #[test]
+    fn trailing_padding_ends_the_data() {
+        let mut bytes = record(&[0; 8], 4);
+        bytes.extend_from_slice(b"\r\n\0");
+        let mut reader = BlockReader::new(&bytes, PostVersion::V9601);
+
+        assert_eq!(reader.next_raw_block().unwrap().unwrap().bytes.len(), 8);
+        assert!(reader.next_raw_block().unwrap().is_none());
+    }
+
+    #[test]
+    fn truncated_record_is_reported_as_truncation() {
+        let bytes = record(&[0; 16], 4);
+        let mut reader = BlockReader::new(&bytes[..bytes.len() - 6], PostVersion::V9601);
+
+        let error = reader.next_raw_block().err().unwrap();
+        assert!(is_truncation(&error));
     }
 }

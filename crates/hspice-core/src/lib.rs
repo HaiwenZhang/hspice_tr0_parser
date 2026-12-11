@@ -5,12 +5,14 @@
 //! ## Supported Formats
 //!
 //! - HSPICE binary (.tr0, .ac0, .sw0)
+//! - HSPICE ASCII post format (`.OPTION POST=2`)
 //! - SPICE3/ngspice raw (binary and ASCII)
 //!
 //! ## Features
 //!
 //! - Memory-mapped file I/O for efficient large file handling
-//! - Support for both 9601 (float32) and 2001 (float64) formats
+//! - Support for 9601 (float32), 2001 (float64), and 2013 (mixed precision)
+//!   formats
 //! - Streaming reader for processing very large files
 //! - Bidirectional conversion between HSPICE and SPICE3 raw formats
 //! - Structured logging via `tracing` for diagnostics
@@ -60,8 +62,10 @@
 //! let result = hspice_core::read("simulation.tr0").unwrap();
 //! ```
 
+mod ascii;
 mod block_reader;
 mod data_builder;
+mod data_source;
 mod hspice_writer;
 mod parser;
 mod raw_parser;

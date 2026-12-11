@@ -1,6 +1,8 @@
 # hspicetr0parser
 
-[![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+**English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
+[![Apache 2.0 License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.12–3.14](https://img.shields.io/badge/Python-3.12%20%7C%203.13%20%7C%203.14-green.svg)](https://www.python.org/)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![C API](https://img.shields.io/badge/C_API-Available-blue.svg)](docs/api/c_cpp.md)
@@ -26,6 +28,8 @@ High-performance HSPICE binary file and SPICE3 raw file parser with **Python**, 
 | ----------- | -------------- | ---------------- |
 | HSPICE 9601 | Binary float32 | .tr0, .ac0, .sw0 |
 | HSPICE 2001 | Binary float64 | .tr0, .ac0, .sw0 |
+| HSPICE 2013 | Binary float64 scale, float32 signals | .tr0, .ac0, .sw0 |
+| HSPICE ASCII (`POST=2`) | Fixed-width text (read only) | .tr0, .ac0, .sw0 |
 | SPICE3 Raw  | Binary/ASCII   | .raw             |
 
 ## API Documentation
@@ -71,7 +75,7 @@ cargo build -p hspice-cli --release
 | `info <FILE>`       | Print only the file header (fast, no data read)                     |
 | `read <FILE>`       | Read HSPICE file; `--json` for structured output, `--signal NAME` to dump one signal |
 | `read-raw <FILE>`   | Read SPICE3 raw file (auto binary / ASCII)                          |
-| `convert <IN> <OUT>` | Convert HSPICE ↔ SPICE3 raw; `--post-version 9601\|2001` for HSPICE output |
+| `convert <IN> <OUT>` | Convert HSPICE ↔ SPICE3 raw; `--post-version 9601\|2001\|2013` for HSPICE output |
 | `stream <FILE>`     | Stream chunks as JSON Lines (`--chunk-size`, `--signal`)            |
 | `export <FILE>`     | Export to CSV (`--output`, `--format auto\|hspice\|raw`, `--signal`, `--delimiter`) |
 
@@ -91,7 +95,8 @@ hspice-cli stream huge.tr0 --chunk-size 50000 | process_each_chunk.py
 
 Use `.tr0` for transient, `.ac0` for AC, and `.sw0` for DC output. Version
 `9601` is the default because it matches the widest range of WaveView versions;
-`2001` preserves double precision. The writer reproduces the fixed-width
+`2001` preserves double precision; `2013` keeps the scale in double precision
+and signals in single precision. The writer reproduces the fixed-width
 header and record framing found in `example/`; round-trip tests reproduce the
 9601 TR0, 2001 TR0, 9601 AC0, and 9601 SW0 references byte for byte.
 
@@ -145,4 +150,4 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for multi-crate workspace desig
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) file.
+Apache License 2.0 - see [LICENSE](LICENSE) file.

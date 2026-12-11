@@ -47,7 +47,7 @@ users avoid PyO3, C ABI, WASM, and CLI dependencies.
 
 ```mermaid
 flowchart LR
-    HspiceFile["HSPICE binary<br/>.trN / .acN / .swN"] --> HspiceParser["HSPICE parser"]
+    HspiceFile["HSPICE binary or ASCII<br/>.trN / .acN / .swN"] --> HspiceParser["HSPICE parser"]
     RawFile["SPICE3 raw<br/>binary or ASCII"] --> RawParser["SPICE3 parser"]
     Bytes["in-memory bytes"] --> HspiceParser
     Bytes --> RawParser
@@ -55,7 +55,7 @@ flowchart LR
     HspiceParser --> Result["WaveformResult"]
     RawParser --> Result
 
-    Result --> HspiceWriter["HSPICE writer<br/>9601 or 2001"]
+    Result --> HspiceWriter["HSPICE writer<br/>9601, 2001, or 2013"]
     Result --> RawWriter["SPICE3 binary writer"]
     Result --> Bindings["Python / C ABI / WASM / CLI adapters"]
 ```
@@ -75,7 +75,8 @@ pub struct WaveformResult {
 
 The HSPICE writer supports transient, AC, and DC data. The output extension
 selects and validates the analysis (`.trN`, `.acN`, or `.swN`), while
-`PostVersion::V9601` and `PostVersion::V2001` select `f32` and `f64` storage.
+`PostVersion::V9601` and `PostVersion::V2001` select `f32` and `f64` storage,
+and `PostVersion::V2013` stores an `f64` scale with `f32` signals.
 At present, HSPICE writing is exposed by the Rust, Python, and CLI interfaces;
 the C ABI and WASM interfaces remain read-only.
 
@@ -83,12 +84,14 @@ the C ABI and WASM interfaces remain read-only.
 
 | Module | Purpose |
 | ------ | ------- |
-| `parser` | Parse HSPICE headers and complete in-memory waveforms |
+| `parser` | Parse HSPICE headers (binary or ASCII) and complete in-memory waveforms |
+| `ascii` | Detect HSPICE ASCII post files, normalize their header, decode fixed-width values |
 | `block_reader` | Validate and iterate HSPICE framed records |
-| `data_builder` | Decode interleaved scalar/complex values into column vectors |
-| `stream` | Memory-bounded HSPICE iteration over mapped input |
+| `data_builder` | Decode the logical value stream (9601/2001/2013 or ASCII values) into column vectors; detect end markers at row boundaries; skip unselected columns |
+| `data_source` | Feed binary records or ASCII lines into the builder; handle truncation and trailing padding |
+| `stream` | Memory-bounded HSPICE iteration over mapped input, across every sweep table |
 | `raw_parser` | Parse binary and ASCII SPICE3 raw files |
-| `hspice_writer` | Validate and write little-endian HSPICE 9601/2001 records |
+| `hspice_writer` | Validate and write little-endian HSPICE 9601/2001/2013 records |
 | `writer` | Write SPICE3 binary raw files and implement HSPICE-to-raw conversion |
 | `types` | Public result, variable, analysis, precision, and error types |
 
@@ -128,4 +131,4 @@ hspice_tr0_parser/
 
 ---
 
-_Workspace version: 1.5.0 | Last updated: 2026-08-01_
+_Workspace version: 2.0.0 | Last updated: 2026-12-11_

@@ -6,7 +6,7 @@ extensions are `.tr0`, `.ac0`, and `.sw0`.
 
 ## Overview
 
-HSPICE is a circuit simulator that produces output files containing voltage and current values from simulated circuits. When using `.option post=1`, HSPICE generates binary output files. The format version can be specified with `.option post_version=9601` or `.option post_version=2001`.
+HSPICE is a circuit simulator that produces output files containing voltage and current values from simulated circuits. When using `.option post=1`, HSPICE generates binary output files. The format version can be specified with `.option post_version=9601`, `.option post_version=2001`, or `.option post_version=2013`. `.option post=2` produces the ASCII variant described at the end of this document.
 
 ### Supported Analysis Types
 
@@ -25,6 +25,7 @@ The scalar width follows the POST version described below.
 | `9007`  | Legacy format   | 4-byte float  |
 | `9601`  | Standard format | 4-byte float  |
 | `2001`  | Extended format | 8-byte double |
+| `2013`  | Mixed precision | 8-byte double scale and end marker; 4-byte float signals and sweep values |
 
 ### Writing Compatible Files
 
@@ -34,12 +35,16 @@ convert a SPICE3/ngspice raw file directly:
 ```bash
 hspice-cli convert simulation.raw simulation.tr0
 hspice-cli convert simulation.raw simulation.tr0 --post-version 2001
+hspice-cli convert simulation.raw simulation.tr0 --post-version 2013
 ```
 
 Generated records are little-endian, use an 8192-byte maximum payload, and
 include the precision-specific end marker. The output extension must match the
 analysis (`.trN` transient, `.acN` AC, `.swN` DC). `PostVersion::V9601`
 downcasts values to `f32`; `PostVersion::V2001` stores `f64` values.
+`PostVersion::V2013` stores the scale as `f64` and everything else as `f32`;
+like HSPICE, its records hold whole rows and each table's `f64` end marker is
+written in a record of its own.
 
 The writer accepts transient, AC, and DC `WaveformResult` values. It rejects
 operating-point, noise, and unknown analyses; empty or inconsistent tables;
@@ -102,7 +107,7 @@ section**, and a 4-byte **block trailer**.
 | Offset | Size (bytes) | Description                                                  |
 | ------ | ------------ | ------------------------------------------------------------ |
 | 0      | 4            | Endianness marker (`0x00000004` for LE, `0x04000000` for BE) |
-| 4      | 4            | Number of payload items (not required by the current reader) |
+| 4      | 4            | Number of payload items: data bytes / value size (4 for 9601 and 2013, 8 for 2001); header records use data bytes / 8. The reader logs a warning on mismatch. |
 | 8      | 4            | Endianness marker (same as offset 0)                         |
 | 12     | 4            | Number of data bytes in this block                           |
 
@@ -145,12 +150,15 @@ The header string consists of several concatenated substrings (no newline charac
 | 4-7              | 4      | Number of probes                         |
 | 8-11             | 4      | Number of sweeps (0 or 1)                |
 | 16-19            | 4      | Post format identifier 1 (`9007`/`9601`) |
-| 20-23            | 4      | Post format identifier 2 (`2001`)        |
+| 20-23            | 4      | Post format identifier 2 (`2001`/`2013`) |
 | 24-87            | 64     | Simulation title / source filename       |
 | 88-111           | 24     | Date and time string                     |
-| 176-185          | 10     | Sweep size (format 9601)                 |
-| 187-196          | 10     | Sweep size (format 2001)                 |
+| 176-185          | 10     | Sweep size (version at offset 16)        |
+| 187-196          | 10     | Sweep size (version at offset 20)        |
 | 256+             | varies | Vector descriptions                      |
+
+Some third-party writers put `2001` or `2013` at offset 16; the reader accepts
+that placement too.
 
 ### Example Header
 
@@ -194,6 +202,9 @@ All blocks after the header contain simulation data. The data section stores flo
 | ------- | --------- | --------------- | ------------------------ |
 | 9601    | float32   | 4               | `1.0000000150474662e+30` |
 | 2001    | float64   | 8               | `1.0e+30`                |
+| 2013    | float64 scale, float32 signals and sweep value | 8 / 4 | `1.0e+30` (float64) |
+
+A 2013 row is therefore `8 + 4 × (columns − 1)` bytes.
 
 ### Data Interleaving Pattern
 
@@ -224,12 +235,17 @@ FREQ₀, Real(Signal₀)_f₀, Imag(Signal₀)_f₀, Real(Signal₁)_f₀, Imag(
 
 ### End-of-Data Marker
 
-The last data block contains a special marker value to indicate end of data:
+Each table ends with a marker in the scale position of a row:
 
 | Version | Marker Value                                      |
 | ------- | ------------------------------------------------- |
 | 9601    | `> 9e29` (approximately `1.0000000150474662e+30`) |
 | 2001    | `1.0e+30`                                         |
+| 2013    | `1.0e+30` as float64                              |
+
+The reader treats any scale value `>= 9e29` at a row boundary as the marker.
+It does not rely on the marker being the last value of a record: one record
+may end one sweep table and start the next.
 
 ## Sweep Support
 
@@ -261,9 +277,9 @@ Data begins immediately without sweep value prefix:
 
 ## ASCII Format
 
-Some HSPICE configurations produce ASCII output instead of binary. The layout
-below is included for format context; this repository currently reads and
-writes only binary HSPICE. ASCII HSPICE input is rejected.
+`.option post=2` produces ASCII output. The reader detects it from the first
+line (digit counts plus a version string at offset 16 or 20) and decodes it
+with the same table logic as binary data.
 
 ![ASCII file structure](figures/ASCII_File.png)
 <sub>Figure 4: Overall ASCII file structure</sub>
@@ -278,9 +294,17 @@ writes only binary HSPICE. ASCII HSPICE input is rejected.
 Key differences from binary format:
 
 - No block head or block tail
+- The header is the binary header text wrapped into 80-character lines;
+  removing the line breaks restores the fixed field positions
 - Values are ASCII strings in scientific notation
-- No separators between values
+- No separators between values (`0.1000000E+01-.5000000E-03`); fields never
+  wrap across lines
 - Sweep terminator followed by newline character
+
+The reader derives the field width from the first value (mantissa through `E`
+plus sign and two exponent digits). It also accepts headers that are not
+wrapped at 80 columns, written as a count line, a title line, a date line, and
+then type codes and names.
 
 ## Parsing Algorithm Summary
 
@@ -290,13 +314,18 @@ Key differences from binary format:
 3. Detect endianness from bytes 0-3 and 8-11
 4. Read header data section until "$&%#" marker
 5. Parse header: extract signal count, names, format version
-6. For each declared sweep table, read data blocks
+6. Decode the logical value stream across data blocks
    a. Read block header (16 bytes)
-   b. Read N bytes of float data
+   b. Read N bytes of data; rows and values may continue in the next block
    c. Read block tail (4 bytes), verify matches header
-   d. If the precision-specific marker is reached, end the current table
+   d. At each row boundary, a scale value >= 9e29 ends the current table;
+      the next table (with its sweep value) may start in the same block
+   e. Stop after the declared number of tables; ignore trailing padding
 7. Convert interleaved data to per-signal arrays
 ```
+
+If the data ends before the last end marker (for example, a simulation that
+was killed), the reader logs a warning and returns every complete row.
 
 ## Implementation Support
 
@@ -304,14 +333,12 @@ Key differences from binary format:
 | ---------- | ------ | ------ |
 | Binary 9007/9601 (`f32`) | Yes | Writes 9601 |
 | Binary 2001 (`f64`) | Yes | Yes |
+| Binary 2013 (mixed) | Yes | Yes |
 | Little-endian records | Yes | Yes |
 | Big-endian records | Yes | No |
-| ASCII HSPICE | No | No |
+| ASCII HSPICE | Yes | No |
 | Transient, AC, and DC | Yes | Yes |
-| Parameter-sweep tables | Full read: yes | Yes |
-
-The streaming reader currently stops at the first data-table end marker; use
-the full `read()` API for every table in a parameter sweep.
+| Parameter-sweep tables | Yes (full and streaming reads) | Yes |
 
 ## References
 

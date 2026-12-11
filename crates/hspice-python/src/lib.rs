@@ -256,6 +256,8 @@ fn chunk_to_python(py: Python<'_>, chunk: DataChunk) -> PyResult<Py<PyDict>> {
     let chunk_dict = PyDict::new(py);
     chunk_dict.set_item("chunk_index", chunk.chunk_index)?;
     chunk_dict.set_item("time_range", chunk.time_range)?;
+    chunk_dict.set_item("sweep_index", chunk.sweep_index)?;
+    chunk_dict.set_item("sweep_value", chunk.sweep_value)?;
 
     let data_dict = PyDict::new(py);
     for (name, vector) in chunk.data {
@@ -316,9 +318,10 @@ pub fn convert_raw_to_hspice(
     let post_version = match post_version {
         "9601" => PostVersion::V9601,
         "2001" => PostVersion::V2001,
+        "2013" => PostVersion::V2013,
         value => {
             return Err(PyRuntimeError::new_err(format!(
-                "unsupported post_version {value:?}; expected '9601' or '2001'"
+                "unsupported post_version {value:?}; expected '9601', '2001', or '2013'"
             )))
         }
     };

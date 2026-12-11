@@ -28,7 +28,7 @@ Download `hspice-wasm-<version>.tgz` from GitHub Releases and install it as a
 local npm package:
 
 ```bash
-npm install ./hspice-wasm-1.5.0.tgz
+npm install ./hspice-wasm-2.0.0.tgz
 ```
 
 The release workflow does not publish the package to the npm registry. To use a

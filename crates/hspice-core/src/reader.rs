@@ -4,6 +4,17 @@ use std::io::{Error, ErrorKind};
 
 use crate::types::{Endian, Result, WaveformError};
 
+/// Decoded 16-byte record header.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlockHeader {
+    /// Payload size in bytes.
+    pub byte_count: usize,
+    /// Item count field; HSPICE stores `byte_count / item_size` here.
+    pub count_field: i32,
+    /// Value the record trailer must repeat.
+    pub trailer: i32,
+}
+
 /// Memory-mapped file reader for efficient large file parsing
 pub(crate) struct MmapReader<'a> {
     data: &'a [u8],
@@ -37,12 +48,6 @@ impl<'a> MmapReader<'a> {
         &self.data[self.pos..]
     }
 
-    /// Advance over already-consumed bytes.
-    #[inline]
-    pub(crate) fn advance(&mut self, count: usize) -> Result<()> {
-        self.read_bytes(count).map(|_| ())
-    }
-
     #[inline]
     pub(crate) fn read_bytes(&mut self, count: usize) -> Result<&'a [u8]> {
         let end = self
@@ -61,7 +66,7 @@ impl<'a> MmapReader<'a> {
     }
 
     /// Read and detect endianness from block header
-    pub(crate) fn read_block_header(&mut self, item_size: usize) -> Result<(usize, i32)> {
+    pub(crate) fn read_block_header(&mut self, item_size: usize) -> Result<BlockHeader> {
         if item_size == 0 {
             return Err(WaveformError::FormatError(
                 "block item size must be non-zero".into(),
@@ -105,6 +110,12 @@ impl<'a> MmapReader<'a> {
 
         self.endian = Some(endian);
 
+        let count_field = endian.read_i32([
+            header_bytes[4],
+            header_bytes[5],
+            header_bytes[6],
+            header_bytes[7],
+        ]);
         let trailer_value = endian.read_i32([
             header_bytes[12],
             header_bytes[13],
@@ -120,8 +131,11 @@ impl<'a> MmapReader<'a> {
                 "block byte count {byte_count} is not divisible by item size {item_size}"
             )));
         }
-        let num_items = byte_count / item_size;
-        Ok((num_items, trailer_value))
+        Ok(BlockHeader {
+            byte_count,
+            count_field,
+            trailer: trailer_value,
+        })
     }
 
     /// Read block trailer and verify

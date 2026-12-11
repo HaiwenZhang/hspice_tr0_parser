@@ -1,4 +1,4 @@
-//! HSPICE binary file parser.
+//! HSPICE waveform file parser (binary records and ASCII post format).
 
 use std::fs::File;
 use std::path::Path;
@@ -6,14 +6,16 @@ use std::path::Path;
 use memmap2::Mmap;
 use tracing::{debug, info, instrument, trace};
 
-use crate::data_builder::DataTableBuilder;
+use crate::ascii;
+use crate::data_builder::TableLayout;
+use crate::data_source::{collect_tables, DataCursor, DataEncoding};
 use crate::reader::MmapReader;
 use crate::types::{
     AnalysisType, DataTable, PostVersion, Result, Variable, WaveformError, WaveformResult,
     COMPLEX_VAR, DATE_END_POSITION, DATE_START_POSITION, FREQUENCY_TYPE, NUM_OF_PROBES_POSITION,
     NUM_OF_SWEEPS_END_POSITION, NUM_OF_SWEEPS_POSITION, NUM_OF_VARIABLES_POSITION,
     POST_START_POSITION1, POST_START_POSITION2, POST_STRING11, POST_STRING12, POST_STRING21,
-    REAL_VAR, SWEEP_SIZE_POSITION1, SWEEP_SIZE_POSITION2, TITLE_START_POSITION,
+    POST_STRING22, REAL_VAR, SWEEP_SIZE_POSITION1, SWEEP_SIZE_POSITION2, TITLE_START_POSITION,
     VECTOR_DESCRIPTION_START_POSITION,
 };
 
@@ -30,9 +32,9 @@ fn read_header_blocks(reader: &mut MmapReader) -> Result<Vec<u8>> {
     let mut buffer = Vec::with_capacity(4096);
 
     loop {
-        let (num_items, trailer) = reader.read_block_header(1)?;
-        let block_data = reader.read_bytes(num_items)?;
-        reader.read_block_trailer(trailer)?;
+        let header = reader.read_block_header(1)?;
+        let block_data = reader.read_bytes(header.byte_count)?;
+        reader.read_block_trailer(header.trailer)?;
 
         buffer.extend_from_slice(block_data);
 
@@ -88,6 +90,48 @@ pub struct HeaderMetadata {
     pub sweep_size: i32,
 }
 
+impl HeaderMetadata {
+    /// Number of leading signals stored as complex pairs.
+    pub(crate) fn complex_signal_count(&self) -> Result<usize> {
+        if self.var_type == COMPLEX_VAR {
+            usize::try_from(self.num_variables - 1).map_err(|_| {
+                WaveformError::FormatError(format!(
+                    "invalid complex variable count: {}",
+                    self.num_variables
+                ))
+            })
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Shape of each data table.
+    pub(crate) fn table_layout(&self) -> Result<TableLayout> {
+        let num_complex_signals = self.complex_signal_count()?;
+        if self.num_vectors == 0 || num_complex_signals >= self.num_vectors {
+            return Err(WaveformError::FormatError(format!(
+                "invalid vector counts: {} vectors, {num_complex_signals} complex",
+                self.num_vectors
+            )));
+        }
+        Ok(TableLayout {
+            version: self.post_version,
+            num_vectors: self.num_vectors,
+            num_complex_signals,
+            has_sweep: self.sweep_name.is_some(),
+        })
+    }
+
+    /// Number of data tables (sweep points) declared by the header.
+    pub(crate) fn table_count(&self) -> Result<usize> {
+        usize::try_from(self.sweep_size)
+            .map(|count| count.max(1))
+            .map_err(|_| {
+                WaveformError::FormatError(format!("invalid sweep count: {}", self.sweep_size))
+            })
+    }
+}
+
 /// Parse vector names from header buffer
 fn parse_vector_names(buf: &[u8], num_vectors: usize) -> Result<(String, Vec<String>)> {
     if buf.len() < VECTOR_DESCRIPTION_START_POSITION {
@@ -117,42 +161,53 @@ fn get_sweep_info(
     buf: &[u8],
     tokens: &[&str],
     num_vectors: usize,
+    sweep_size_position: usize,
 ) -> Result<Option<(String, i32)>> {
     let Some(sweep_name) = tokens.get(2 * num_vectors) else {
         return Ok(None);
     };
-    let post_str = extract_string(buf, POST_START_POSITION2, POST_START_POSITION2 + 4);
-    let sweep_size = if post_str == POST_STRING21 {
-        extract_int(
-            buf,
-            SWEEP_SIZE_POSITION2,
-            SWEEP_SIZE_POSITION2 + 10,
-            "sweep size",
-        )?
-    } else {
-        extract_int(
-            buf,
-            SWEEP_SIZE_POSITION1,
-            SWEEP_SIZE_POSITION1 + 10,
-            "sweep size",
-        )?
-    };
+    let sweep_size = extract_int(
+        buf,
+        sweep_size_position,
+        sweep_size_position + 10,
+        "sweep size",
+    )?;
     Ok(Some(((*sweep_name).to_owned(), sweep_size)))
 }
 
 /// Parse all header metadata from buffer
 fn parse_header_metadata(header_buf: &[u8]) -> Result<HeaderMetadata> {
+    if header_buf.len() < VECTOR_DESCRIPTION_START_POSITION {
+        return Err(WaveformError::FormatError(format!(
+            "header has {} bytes; expected at least {VECTOR_DESCRIPTION_START_POSITION}",
+            header_buf.len()
+        )));
+    }
+
     let post1 = extract_string(header_buf, POST_START_POSITION1, POST_START_POSITION1 + 4);
     let post2 = extract_string(header_buf, POST_START_POSITION2, POST_START_POSITION2 + 4);
 
-    if post1 != POST_STRING11 && post1 != POST_STRING12 && post2 != POST_STRING21 {
-        return Err(WaveformError::FormatError("Unknown post format".into()));
-    }
-
     let post_version = if post2 == POST_STRING21 {
         PostVersion::V2001
-    } else {
+    } else if post2 == POST_STRING22 {
+        PostVersion::V2013
+    } else if post1 == POST_STRING11 || post1 == POST_STRING12 {
         PostVersion::V9601
+    } else if post1 == POST_STRING21 {
+        // Some third-party writers put 2001/2013 at the 9601 position.
+        PostVersion::V2001
+    } else if post1 == POST_STRING22 {
+        PostVersion::V2013
+    } else {
+        return Err(WaveformError::FormatError(format!(
+            "Unknown post format {post1:?}/{post2:?}"
+        )));
+    };
+    // The sweep size follows the version string's position.
+    let sweep_size_position = if post2 == POST_STRING21 || post2 == POST_STRING22 {
+        SWEEP_SIZE_POSITION2
+    } else {
+        SWEEP_SIZE_POSITION1
     };
 
     let date = extract_string(header_buf, DATE_START_POSITION, DATE_END_POSITION);
@@ -213,7 +268,7 @@ fn parse_header_metadata(header_buf: &[u8]) -> Result<HeaderMetadata> {
     let (scale_name, names) = parse_vector_names(header_buf, num_vectors)?;
 
     let (sweep_name, sweep_size) = if num_sweeps == 1 {
-        get_sweep_info(header_buf, &tokens, num_vectors)?
+        get_sweep_info(header_buf, &tokens, num_vectors, sweep_size_position)?
             .map(|(name, size)| (Some(name), size.max(1)))
             .unwrap_or((None, 1))
     } else {
@@ -234,118 +289,57 @@ fn parse_header_metadata(header_buf: &[u8]) -> Result<HeaderMetadata> {
     })
 }
 
-/// Estimate rows before decoding so every output vector allocates only once.
+/// Estimate rows per table so every output vector allocates only once.
 /// Record headers make this a small overestimate, which is preferable to
 /// reallocating gigabyte-scale vectors.
 fn estimate_table_rows(
     data_bytes: usize,
-    version: PostVersion,
-    num_columns: usize,
-    remaining_sweeps: usize,
+    layout: &TableLayout,
+    encoding: DataEncoding,
+    tables: usize,
 ) -> usize {
-    if num_columns == 0 {
-        return 0;
-    }
-    let item_size = match version {
-        PostVersion::V9601 => 4,
-        PostVersion::V2001 => 8,
+    let row_bytes = match encoding {
+        DataEncoding::Binary => layout.row_bytes(),
+        // ASCII fields are at least 11 characters wide.
+        DataEncoding::Ascii => layout.values_per_row() * 11,
     };
-    data_bytes / remaining_sweeps.max(1) / item_size / num_columns
-}
-
-/// Read one table directly into its final vectors.
-fn read_data_table(
-    reader: &mut MmapReader,
-    meta: &HeaderMetadata,
-    remaining_sweeps: usize,
-) -> Result<DataTable> {
-    use crate::block_reader::BlockReader;
-
-    let (table, consumed, blocks, format, trailing_values) = {
-        let data = reader.remaining_bytes();
-        let num_columns = if meta.var_type == COMPLEX_VAR {
-            meta.num_vectors
-                + usize::try_from(meta.num_variables - 1).map_err(|_| {
-                    WaveformError::FormatError(format!(
-                        "invalid complex variable count: {}",
-                        meta.num_variables
-                    ))
-                })?
-        } else {
-            meta.num_vectors
-        };
-        let capacity =
-            estimate_table_rows(data.len(), meta.post_version, num_columns, remaining_sweeps);
-        let num_complex_signals = num_columns - meta.num_vectors;
-        let mut table_builder = DataTableBuilder::new(
-            meta.post_version,
-            meta.num_vectors,
-            num_complex_signals,
-            meta.sweep_name.is_some(),
-            capacity,
-        );
-        let mut block_reader = BlockReader::new(data, meta.post_version);
-
-        while let Some(block) = block_reader.next_raw_block()? {
-            table_builder.push_raw_block(block.bytes, block.endian, block.is_end);
-            if block.is_end {
-                break;
-            }
-        }
-
-        let trailing_values = table_builder.trailing_value_count();
-        (
-            table_builder.finish(),
-            block_reader.bytes_consumed(),
-            block_reader.block_count(),
-            block_reader.format_name(),
-            trailing_values,
-        )
-    };
-
-    reader.advance(consumed)?;
-
-    debug!(
-        blocks,
-        format,
-        points = table.len(),
-        trailing_values,
-        "Read data table"
-    );
-
-    Ok(table)
+    data_bytes / tables.max(1) / row_bytes.max(1)
 }
 
 // ============================================================================
 // Main entry point
 // ============================================================================
 
-/// Validate file format before parsing
-fn validate_file_format(data: &[u8]) -> Result<()> {
-    if data.is_empty() {
-        return Err(WaveformError::FormatError("File is empty".into()));
-    }
-    if data[0] >= b' ' {
-        return Err(WaveformError::FormatError(
-            "File is ASCII format, only binary supported".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Parse only the header, return metadata and data start position
 pub fn parse_header_only(mmap: &Mmap) -> Result<(HeaderMetadata, usize)> {
-    parse_header_from_bytes(mmap)
+    parse_header_from_bytes(mmap).map(|(metadata, start, _)| (metadata, start))
 }
 
-fn parse_header_from_bytes(data: &[u8]) -> Result<(HeaderMetadata, usize)> {
-    validate_file_format(data)?;
-    let mut reader = MmapReader::new(data);
-    let header_buf = read_header_blocks(&mut reader)?;
-    let metadata = parse_header_metadata(&header_buf)?;
+/// Parses a binary or ASCII header, returning the data offset and encoding.
+pub(crate) fn parse_header_from_bytes(
+    data: &[u8],
+) -> Result<(HeaderMetadata, usize, DataEncoding)> {
+    let Some(&first) = data.first() else {
+        return Err(WaveformError::FormatError("File is empty".into()));
+    };
 
-    let data_position = data.len() - reader.remaining();
-    Ok((metadata, data_position))
+    if first < b' ' {
+        let mut reader = MmapReader::new(data);
+        let header_buf = read_header_blocks(&mut reader)?;
+        let metadata = parse_header_metadata(&header_buf)?;
+        let data_position = data.len() - reader.remaining();
+        return Ok((metadata, data_position, DataEncoding::Binary));
+    }
+
+    if ascii::looks_like_ascii(data) {
+        let (header_buf, data_position) = ascii::split_header(data)?;
+        let metadata = parse_header_metadata(&header_buf)?;
+        return Ok((metadata, data_position, DataEncoding::Ascii));
+    }
+
+    Err(WaveformError::FormatError(
+        "not an HSPICE waveform: neither binary records nor ASCII post format".into(),
+    ))
 }
 
 /// Infer analysis type from filename
@@ -385,14 +379,11 @@ pub(crate) fn hspice_read_bytes_impl(data: &[u8], filename_hint: &str) -> Result
 }
 
 fn parse_hspice_bytes(data: &[u8], filename_hint: &str) -> Result<WaveformResult> {
-    validate_file_format(data)?;
-
-    let mut reader = MmapReader::new(data);
-    let header_buf = read_header_blocks(&mut reader)?;
-    let meta = parse_header_metadata(&header_buf)?;
+    let (meta, data_start, encoding) = parse_header_from_bytes(data)?;
 
     info!(
         version = ?meta.post_version,
+        ?encoding,
         vectors = meta.num_vectors,
         scale = %meta.scale_name,
         "Header parsed"
@@ -423,18 +414,11 @@ fn parse_hspice_bytes(data: &[u8], filename_hint: &str) -> Result<WaveformResult
     }
     trace!(count = variables.len(), "Variables built");
 
-    // Read data tables
-    let sweep_count = usize::try_from(meta.sweep_size).map_err(|_| {
-        WaveformError::FormatError(format!("invalid sweep count: {}", meta.sweep_size))
-    })?;
-    let mut tables = Vec::with_capacity(sweep_count);
-
-    for sweep_idx in 0..sweep_count {
-        trace!(sweep = sweep_idx + 1, total = sweep_count, "Reading sweep");
-
-        let remaining_sweeps = sweep_count - sweep_idx;
-        tables.push(read_data_table(&mut reader, &meta, remaining_sweeps)?);
-    }
+    let layout = meta.table_layout()?;
+    let table_count = meta.table_count()?;
+    let capacity = estimate_table_rows(data.len() - data_start, &layout, encoding, table_count);
+    let cursor = DataCursor::new(encoding, meta.post_version, data_start);
+    let tables = collect_tables(data, cursor, layout, table_count, capacity)?;
 
     info!(
         tables = tables.len(),
@@ -459,7 +443,8 @@ mod tests {
 
     fn append_f32_block(bytes: &mut Vec<u8>, values: &[f32]) {
         let byte_count = (values.len() * 4) as i32;
-        for value in [4_i32, byte_count, 4_i32, byte_count] {
+        let count = values.len() as i32;
+        for value in [4_i32, count, 4_i32, byte_count] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         for value in values {
@@ -468,19 +453,17 @@ mod tests {
         bytes.extend_from_slice(&byte_count.to_le_bytes());
     }
 
-    fn real_sweep_metadata() -> HeaderMetadata {
-        HeaderMetadata {
-            title: String::new(),
-            date: String::new(),
-            post_version: PostVersion::V9601,
-            num_variables: 2,
+    fn real_sweep_layout() -> TableLayout {
+        TableLayout {
+            version: PostVersion::V9601,
             num_vectors: 3,
-            var_type: REAL_VAR,
-            scale_name: "TIME".into(),
-            names: vec!["a".into(), "b".into()],
-            sweep_name: Some("corner".into()),
-            sweep_size: 2,
+            num_complex_signals: 0,
+            has_sweep: true,
         }
+    }
+
+    fn real(table: &DataTable, index: usize) -> &[f64] {
+        table.vectors[index].as_real_slice().expect("real vector")
     }
 
     #[test]
@@ -515,7 +498,13 @@ mod tests {
     }
 
     #[test]
-    fn reads_multiple_sweep_tables_without_consuming_following_table() {
+    fn short_header_is_rejected_without_panicking() {
+        let error = parse_header_metadata(b"00050000000000009601").unwrap_err();
+        assert!(error.to_string().contains("header has"));
+    }
+
+    #[test]
+    fn reads_multiple_sweep_tables_in_separate_records() {
         let mut bytes = Vec::new();
         append_f32_block(
             &mut bytes,
@@ -526,24 +515,66 @@ mod tests {
             &[2.0, 2.0, 12.0, 22.0, 3.0, 13.0, 23.0, END_MARKER_9601],
         );
 
-        let meta = real_sweep_metadata();
-        let mut reader = MmapReader::new(&bytes);
-        let first = read_data_table(&mut reader, &meta, 2).unwrap();
-        let second = read_data_table(&mut reader, &meta, 1).unwrap();
+        let cursor = DataCursor::new(DataEncoding::Binary, PostVersion::V9601, 0);
+        let tables = collect_tables(&bytes, cursor, real_sweep_layout(), 2, 0).unwrap();
 
-        assert_eq!(first.sweep_value, Some(1.0));
-        assert_eq!(second.sweep_value, Some(2.0));
-        assert_eq!(first.len(), 2);
-        assert_eq!(second.len(), 2);
-        assert_eq!(reader.remaining(), 0);
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].sweep_value, Some(1.0));
+        assert_eq!(tables[1].sweep_value, Some(2.0));
+        assert_eq!(real(&tables[0], 0), [0.0, 1.0]);
+        assert_eq!(real(&tables[1], 2), [22.0, 23.0]);
+    }
 
-        let VectorData::Real(first_time) = &first.vectors[0] else {
-            panic!("expected real scale");
+    #[test]
+    fn reads_sweep_tables_sharing_one_record() {
+        let mut bytes = Vec::new();
+        append_f32_block(
+            &mut bytes,
+            &[1.0, 0.0, 10.0, 20.0, END_MARKER_9601, 2.0, 5.0, 12.0, 22.0],
+        );
+        append_f32_block(&mut bytes, &[END_MARKER_9601]);
+
+        let cursor = DataCursor::new(DataEncoding::Binary, PostVersion::V9601, 0);
+        let tables = collect_tables(&bytes, cursor, real_sweep_layout(), 2, 0).unwrap();
+
+        assert_eq!(tables.len(), 2);
+        assert_eq!(real(&tables[1], 0), [5.0]);
+        assert_eq!(tables[1].sweep_value, Some(2.0));
+    }
+
+    #[test]
+    fn truncated_data_keeps_complete_rows() {
+        let mut bytes = Vec::new();
+        append_f32_block(&mut bytes, &[1.0, 0.0, 10.0, 20.0, 1.0, 11.0, 21.0]);
+        append_f32_block(&mut bytes, &[2.0, 12.0, 22.0, END_MARKER_9601]);
+        bytes.truncate(bytes.len() - 10);
+
+        let cursor = DataCursor::new(DataEncoding::Binary, PostVersion::V9601, 0);
+        let tables = collect_tables(&bytes, cursor, real_sweep_layout(), 2, 0).unwrap();
+
+        assert_eq!(tables.len(), 1);
+        assert_eq!(real(&tables[0], 1), [10.0, 11.0]);
+    }
+
+    #[test]
+    fn complex_layout_reads_pairs() {
+        let mut bytes = Vec::new();
+        append_f32_block(&mut bytes, &[1.0, 2.0, 3.0, 4.0, END_MARKER_9601]);
+        let layout = TableLayout {
+            version: PostVersion::V9601,
+            num_vectors: 3,
+            num_complex_signals: 1,
+            has_sweep: false,
         };
-        let VectorData::Real(second_b) = &second.vectors[2] else {
-            panic!("expected real signal");
+
+        let cursor = DataCursor::new(DataEncoding::Binary, PostVersion::V9601, 0);
+        let tables = collect_tables(&bytes, cursor, layout, 1, 0).unwrap();
+
+        let VectorData::Complex(values) = &tables[0].vectors[1] else {
+            panic!("expected complex signal");
         };
-        assert_eq!(first_time, &[0.0, 1.0]);
-        assert_eq!(second_b, &[22.0, 23.0]);
+        assert_eq!(values[0].re, 2.0);
+        assert_eq!(values[0].im, 3.0);
+        assert_eq!(real(&tables[0], 2), [4.0]);
     }
 }

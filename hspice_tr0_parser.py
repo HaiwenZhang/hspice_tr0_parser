@@ -97,7 +97,8 @@ def convert_raw_to_hspice(input_path, output_path, post_version="9601", debug=0)
 
     Use a ``.tr0`` output for transient data, ``.ac0`` for AC data, or
     ``.sw0`` for DC data. ``post_version="9601"`` provides the broadest
-    WaveView compatibility; ``"2001"`` preserves double precision.
+    WaveView compatibility; ``"2001"`` preserves double precision;
+    ``"2013"`` stores the scale in double and signals in single precision.
     """
     if debug > 0:
         levels = {1: "info", 2: "debug"}
@@ -107,7 +108,9 @@ def convert_raw_to_hspice(input_path, output_path, post_version="9601", debug=0)
 
 def stream(filename, chunk_size=10000, signals=None, debug=0):
     """
-    Stream HSPICE binary file in chunks for memory-efficient processing.
+    Stream an HSPICE binary or ASCII file in chunks for memory-efficient
+    processing. A chunk never spans two sweep tables, and unselected signals
+    are not decoded.
     
     Args:
         filename: Path to the waveform file
@@ -116,7 +119,8 @@ def stream(filename, chunk_size=10000, signals=None, debug=0):
         debug: Debug level (deprecated, use init_logging() instead)
     
     Yields:
-        dict: Chunk with 'chunk_index', 'time_range', 'data'
+        dict: Chunk with 'chunk_index', 'time_range', 'sweep_index',
+        'sweep_value' (None when not swept), and 'data'
         The iterator is empty if the file cannot be opened or parsed.
     
     Example:

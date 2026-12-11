@@ -78,9 +78,10 @@ match the HSPICE output extension:
 | AC | `.acN` |
 | DC | `.swN` |
 
-`--post-version` accepts `9601` or `2001` and is used only when the output is
-HSPICE. Version 9601 stores `f32` values and is the compatibility-oriented
-default; version 2001 stores `f64` values. Operating-point, noise, and unknown
+`--post-version` accepts `9601`, `2001`, or `2013` and is used only when the
+output is HSPICE. Version 9601 stores `f32` values and is the
+compatibility-oriented default; version 2001 stores `f64` values; version 2013
+stores an `f64` scale with `f32` signals. Operating-point, noise, and unknown
 raw analyses cannot currently be written to HSPICE.
 
 HSPICE-to-raw conversion writes the first data table. Raw-to-HSPICE conversion
@@ -98,7 +99,7 @@ hspice-cli stream large.tr0 \
 Each stdout line is one JSON object:
 
 ```json
-{"chunk_index":0,"time_range":[0.0,1e-6],"data":{"TIME":[0.0,1e-9],"v(out":[0.0,0.1]}}
+{"chunk_index":0,"time_range":[0.0,1e-6],"sweep_index":0,"data":{"TIME":[0.0,1e-9],"v(out":[0.0,0.1]}}
 ```
 
 Complex vectors are arrays of `[real, imaginary]` pairs. The scale is always

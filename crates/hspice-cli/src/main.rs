@@ -114,6 +114,9 @@ enum PostVersionArg {
     /// 64-bit values; preserves double precision.
     #[value(name = "2001")]
     V2001,
+    /// 64-bit scale, 32-bit signals; HSPICE POST_VERSION=2013.
+    #[value(name = "2013")]
+    V2013,
 }
 
 impl From<PostVersionArg> for hspice_core::PostVersion {
@@ -121,6 +124,7 @@ impl From<PostVersionArg> for hspice_core::PostVersion {
         match value {
             PostVersionArg::V9601 => Self::V9601,
             PostVersionArg::V2001 => Self::V2001,
+            PostVersionArg::V2013 => Self::V2013,
         }
     }
 }
