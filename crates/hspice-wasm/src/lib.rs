@@ -1,189 +1,199 @@
-//! WebAssembly bindings for the waveform parser.
+//! WebAssembly bindings: parse a file once, then query metadata and signals.
+//!
+//! ```js
+//! const file = WaveformFile.fromBytes(new Uint8Array(await blob.arrayBuffer()));
+//! file.names();                                // ["TIME", "v(out", ...]
+//! const vout = file.signal("v(out)", { t0: 1e-9, t1: 2e-9 });
+//! file.free();
+//! ```
 
-use hspice_core::{AnalysisType, VarType, VectorData, WaveformResult};
-use js_sys::{Array, Float64Array, Object, Reflect};
+use hspice_core::{Column, Precision, ReadOptions, WaveformFile as CoreFile};
+use js_sys::{Array, Float32Array, Float64Array, Object, Reflect};
 use wasm_bindgen::prelude::*;
 
-// ============================================================================
-// JavaScript Result Types
-// ============================================================================
-
-/// Parse HSPICE binary data from a Uint8Array
-///
-/// # Arguments
-/// * `data` - Binary file content as Uint8Array
-///
-/// # Returns
-/// JavaScript object with parsed waveform data
-#[wasm_bindgen(js_name = parseHspice)]
-pub fn parse_hspice(data: &[u8]) -> Result<JsValue, JsValue> {
-    let result = parse_from_bytes(data)?;
-    create_js_result(&result)
-}
-
-/// Get all signal names from parsed result
-#[wasm_bindgen(js_name = getSignalNames)]
-pub fn get_signal_names(data: &[u8]) -> Result<Array, JsValue> {
-    let result = parse_from_bytes(data)?;
-
-    let names = Array::new();
-    for var in &result.variables {
-        names.push(&JsValue::from_str(&var.name));
-    }
-    Ok(names)
-}
-
-/// Get signal data by name
-#[wasm_bindgen(js_name = getSignalData)]
-pub fn get_signal_data(data: &[u8], signal_name: &str) -> Result<JsValue, JsValue> {
-    let result = parse_from_bytes(data)?;
-
-    let idx = result
-        .var_index(signal_name)
-        .ok_or_else(|| JsValue::from_str(&format!("Signal not found: {}", signal_name)))?;
-
-    let table = result
-        .tables
-        .first()
-        .ok_or_else(|| JsValue::from_str("No data tables"))?;
-
-    let vector = table
-        .vectors
-        .get(idx)
-        .ok_or_else(|| JsValue::from_str("Signal metadata and data are inconsistent"))?;
-    Ok(vector_to_js(vector))
-}
-
-// ============================================================================
-// SPICE3 Raw File Parser
-// ============================================================================
-
-/// Parse SPICE3/ngspice raw file data (auto-detects binary/ASCII format)
-///
-/// # Arguments
-/// * `data` - Raw file content as Uint8Array
-///
-/// # Returns
-/// JavaScript object with parsed waveform data
-#[wasm_bindgen(js_name = parseRaw)]
-pub fn parse_raw(data: &[u8]) -> Result<JsValue, JsValue> {
-    let result = parse_raw_from_bytes(data)?;
-    create_js_result(&result)
-}
-
-// ============================================================================
-// Internal Helpers
-// ============================================================================
-
-fn parse_raw_from_bytes(data: &[u8]) -> Result<WaveformResult, JsValue> {
-    hspice_core::read_raw_bytes(data)
-        .map_err(|error| JsValue::from_str(&format!("Parse raw error: {error}")))
-}
-
-fn parse_from_bytes(data: &[u8]) -> Result<WaveformResult, JsValue> {
-    hspice_core::read_bytes(data, "waveform.tr0")
-        .map_err(|error| JsValue::from_str(&format!("Parse error: {error}")))
-}
-
-fn create_js_result(data: &WaveformResult) -> Result<JsValue, JsValue> {
-    let result = Object::new();
-
-    Reflect::set(&result, &"title".into(), &JsValue::from_str(&data.title))?;
-    Reflect::set(&result, &"date".into(), &JsValue::from_str(&data.date))?;
-    Reflect::set(
-        &result,
-        &"scaleName".into(),
-        &JsValue::from_str(data.scale_name()),
-    )?;
-
-    // Analysis type
-    let analysis = match data.analysis {
-        AnalysisType::Transient => "transient",
-        AnalysisType::AC => "ac",
-        AnalysisType::DC => "dc",
-        AnalysisType::Operating => "operating",
-        AnalysisType::Noise => "noise",
-        AnalysisType::Unknown => "unknown",
+fn js_error(error: &hspice_core::Error) -> JsValue {
+    let kind = match error {
+        hspice_core::Error::Io { .. } => "IOError",
+        hspice_core::Error::Truncated { .. } => "TruncatedError",
+        hspice_core::Error::SignalNotFound { .. } => "SignalNotFoundError",
+        hspice_core::Error::InvalidArgument { .. } => "InvalidArgumentError",
+        _ => "FormatError",
     };
-    Reflect::set(&result, &"analysis".into(), &analysis.into())?;
-
-    // Variables
-    let variables = Array::new();
-    for var in &data.variables {
-        let var_obj = Object::new();
-        Reflect::set(&var_obj, &"name".into(), &JsValue::from_str(&var.name))?;
-        let var_type = match var.var_type {
-            VarType::Time => "time",
-            VarType::Frequency => "frequency",
-            VarType::Voltage => "voltage",
-            VarType::Current => "current",
-            VarType::Unknown => "unknown",
-        };
-        Reflect::set(&var_obj, &"type".into(), &var_type.into())?;
-        variables.push(&var_obj);
-    }
-    Reflect::set(&result, &"variables".into(), &variables)?;
-
-    // Sweep info
-    match &data.sweep_param {
-        Some(name) => Reflect::set(&result, &"sweepParam".into(), &JsValue::from_str(name))?,
-        None => Reflect::set(&result, &"sweepParam".into(), &JsValue::NULL)?,
-    };
-
-    // Tables
-    let tables = Array::new();
-    for table in &data.tables {
-        let table_obj = Object::new();
-
-        // Sweep value
-        match table.sweep_value {
-            Some(v) => Reflect::set(&table_obj, &"sweepValue".into(), &v.into())?,
-            None => Reflect::set(&table_obj, &"sweepValue".into(), &JsValue::NULL)?,
-        };
-
-        // Data as object {name: Float64Array}
-        let signals = Object::new();
-        for (var, vector) in data.variables.iter().zip(table.vectors.iter()) {
-            let js_array = vector_to_js(vector);
-            Reflect::set(&signals, &JsValue::from_str(&var.name), &js_array)?;
-        }
-        Reflect::set(&table_obj, &"signals".into(), &signals)?;
-
-        tables.push(&table_obj);
-    }
-    Reflect::set(&result, &"tables".into(), &tables)?;
-
-    // Counts
-    Reflect::set(
-        &result,
-        &"numPoints".into(),
-        &JsValue::from_f64(data.len() as f64),
-    )?;
-    Reflect::set(
-        &result,
-        &"numVars".into(),
-        &JsValue::from_f64(data.num_vars() as f64),
-    )?;
-    Reflect::set(
-        &result,
-        &"numSweeps".into(),
-        &JsValue::from_f64(data.num_sweeps() as f64),
-    )?;
-
-    Ok(result.into())
+    let value = js_sys::Error::new(&error.to_string());
+    value.set_name(kind);
+    value.into()
 }
 
-fn vector_to_js(vector: &VectorData) -> JsValue {
-    match vector {
-        VectorData::Real(values) => Float64Array::from(values.as_slice()).into(),
-        VectorData::Complex(values) => {
-            let magnitudes: Vec<f64> = values.iter().map(|value| value.norm()).collect();
-            Float64Array::from(magnitudes.as_slice()).into()
+fn set(target: &Object, key: &str, value: &JsValue) -> Result<(), JsValue> {
+    Reflect::set(target, &JsValue::from_str(key), value).map(|_| ())
+}
+
+fn column_to_js(column: &Column) -> Result<JsValue, JsValue> {
+    Ok(match column {
+        Column::F32(values) => Float32Array::from(values.as_slice()).into(),
+        Column::F64(values) => Float64Array::from(values.as_slice()).into(),
+        Column::C32(values) => {
+            let re: Vec<f32> = values.iter().map(|value| value.re).collect();
+            let im: Vec<f32> = values.iter().map(|value| value.im).collect();
+            let object = Object::new();
+            set(&object, "re", &Float32Array::from(re.as_slice()).into())?;
+            set(&object, "im", &Float32Array::from(im.as_slice()).into())?;
+            object.into()
         }
+        Column::C64(values) => {
+            let re: Vec<f64> = values.iter().map(|value| value.re).collect();
+            let im: Vec<f64> = values.iter().map(|value| value.im).collect();
+            let object = Object::new();
+            set(&object, "re", &Float64Array::from(re.as_slice()).into())?;
+            set(&object, "im", &Float64Array::from(im.as_slice()).into())?;
+            object.into()
+        }
+    })
+}
+
+fn option_f64(options: &JsValue, key: &str) -> Result<Option<f64>, JsValue> {
+    if options.is_undefined() || options.is_null() {
+        return Ok(None);
+    }
+    let value = Reflect::get(options, &JsValue::from_str(key))?;
+    if value.is_undefined() || value.is_null() {
+        Ok(None)
+    } else {
+        value
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| JsValue::from_str(&format!("option {key} must be a number")))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    // Tests require wasm-pack test, not regular cargo test
+/// A parsed waveform file (HSPICE binary/ASCII or SPICE3 raw).
+#[wasm_bindgen]
+pub struct WaveformFile {
+    file: CoreFile,
+}
+
+#[wasm_bindgen]
+impl WaveformFile {
+    /// Parses the file header. The bytes are copied into WASM memory.
+    #[wasm_bindgen(js_name = fromBytes)]
+    pub fn from_bytes(data: &[u8]) -> Result<WaveformFile, JsValue> {
+        CoreFile::from_bytes(data.to_vec())
+            .map(|file| Self { file })
+            .map_err(|error| js_error(&error))
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn title(&self) -> String {
+        self.file.metadata().title().to_owned()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn date(&self) -> String {
+        self.file.metadata().date().to_owned()
+    }
+
+    /// "transient", "ac", "dc", "op", "noise", or "unknown".
+    #[wasm_bindgen(getter)]
+    pub fn analysis(&self) -> String {
+        self.file.metadata().analysis().to_string()
+    }
+
+    /// For example "hspice-9601-binary" or "spice3-ascii".
+    #[wasm_bindgen(getter)]
+    pub fn format(&self) -> String {
+        self.file.format().to_string()
+    }
+
+    #[wasm_bindgen(getter, js_name = scaleName)]
+    pub fn scale_name(&self) -> String {
+        self.file.metadata().scale().name.clone()
+    }
+
+    /// Sweep parameter name, if any.
+    #[wasm_bindgen(getter)]
+    pub fn sweep(&self) -> Option<String> {
+        self.file.metadata().sweep().map(str::to_owned)
+    }
+
+    #[wasm_bindgen(getter, js_name = tableCount)]
+    pub fn table_count(&self) -> usize {
+        self.file.table_count()
+    }
+
+    /// Every column name, scale first.
+    pub fn names(&self) -> Array {
+        self.file
+            .metadata()
+            .columns()
+            .iter()
+            .map(|signal| JsValue::from_str(&signal.name))
+            .collect()
+    }
+
+    /// Column descriptions: `{ name, kind, complex }`.
+    pub fn columns(&self) -> Result<Array, JsValue> {
+        let array = Array::new();
+        for signal in self.file.metadata().columns() {
+            let object = Object::new();
+            set(&object, "name", &JsValue::from_str(&signal.name))?;
+            set(
+                &object,
+                "kind",
+                &JsValue::from_str(&signal.kind.to_string()),
+            )?;
+            set(&object, "complex", &JsValue::from_bool(signal.complex))?;
+            array.push(&object);
+        }
+        Ok(array)
+    }
+
+    /// Exact rows of a table when known without decoding.
+    #[wasm_bindgen(js_name = rowCount)]
+    pub fn row_count(&self, table: Option<usize>) -> Option<f64> {
+        #[allow(clippy::cast_precision_loss)]
+        self.file
+            .row_count(table.unwrap_or(0))
+            .map(|rows| rows as f64)
+    }
+
+    /// Sweep value of each table (`null` without a sweep).
+    #[wasm_bindgen(js_name = sweepValues)]
+    pub fn sweep_values(&self) -> Result<Array, JsValue> {
+        let waveform = self
+            .file
+            .read(&ReadOptions::new().ids([]).rows(0..1))
+            .map_err(|error| js_error(&error))?;
+        Ok(waveform
+            .tables()
+            .iter()
+            .map(|table| table.sweep_value().map_or(JsValue::NULL, JsValue::from_f64))
+            .collect())
+    }
+
+    /// One signal at native precision: a Float32Array or Float64Array, or
+    /// `{ re, im }` for complex data.
+    ///
+    /// `options`: `{ t0, t1, table, float64 }`, all optional.
+    pub fn signal(&self, name: &str, options: JsValue) -> Result<JsValue, JsValue> {
+        let id = self.file.resolve(name).map_err(|error| js_error(&error))?;
+        let mut read = ReadOptions::new().ids([id]);
+        let (t0, t1) = (option_f64(&options, "t0")?, option_f64(&options, "t1")?);
+        if t0.is_some() || t1.is_some() {
+            read = read.scale_range(t0.unwrap_or(f64::NEG_INFINITY)..=t1.unwrap_or(f64::INFINITY));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let table = option_f64(&options, "table")?.map_or(0, |table| table as usize);
+        read = read.table(table);
+        let wide = !options.is_undefined()
+            && !options.is_null()
+            && Reflect::get(&options, &JsValue::from_str("float64"))?.is_truthy();
+        if wide {
+            read = read.precision(Precision::F64);
+        }
+        let waveform = self.file.read(&read).map_err(|error| js_error(&error))?;
+        let column = waveform.tables()[0]
+            .column(id)
+            .ok_or_else(|| JsValue::from_str("selected column is missing"))?;
+        column_to_js(column)
+    }
 }

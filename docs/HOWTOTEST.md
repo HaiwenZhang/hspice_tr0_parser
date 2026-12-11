@@ -1,140 +1,60 @@
 # How to Test
 
-This repository has Rust unit/integration tests and Python integration tests.
-The committed files in `example/` are required for the format and reference
-comparisons.
-
-CI runs the Python suite on Python 3.12, 3.13, and 3.14 across Linux, macOS,
-and Windows.
-
-## Prerequisites
-
-- Rust stable toolchain
-- Python 3.12, 3.13, or 3.14
-- A virtual environment with `maturin`, NumPy, and pytest
-
-## Set Up the Python Environment
+## Rust
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install maturin numpy pytest
+cargo test --workspace                 # what CI runs (plus fmt and clippy -D warnings)
+cargo test -p hspice-core              # the core alone
+```
+
+| Test target | Covers |
+|---|---|
+| unit tests (`src/**`) | Header parsing, record framing, ASCII fields, layouts, state machines, collectors, index, writers |
+| `tests/golden.rs` | Checksums of every column of every file in `example/`, recorded with the 1.x reader. They are compared for sequential, parallel, `F64`, streamed (chunks of 1000 and 7), and in-memory reads |
+| `tests/api.rs` | Errors, name lookup, truncation (lenient and strict), selections, row and scale windows (HSPICE and raw), precision, `next_into`, conversion round trips, ASCII and multi-plot raw files |
+| `tests/format_variants.rs` | 2013 binary, ASCII post files, third-party writer layouts, the 2013 writer's record shapes, and byte-exact rewriting of the HSPICE files in `example/` |
+| `tests/robustness.rs` | 3600 mutated or truncated example files, plus degenerate inputs: no panics, no runaway allocation |
+
+### Large real files
+
+`tests/golden.rs` has an ignored test for files kept outside the repository. Put the files and a `golden.json` (same format as `crates/hspice-core/tests/golden/examples.json`) in a directory, then run:
+
+```bash
+HSPICE_REAL_DIR=/path/to/files cargo test --release -p hspice-core --test golden -- --ignored --nocapture
+```
+
+Every file is streamed. Files under 4 GB are also read whole.
+
+## Python
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install maturin numpy pytest
 maturin develop --release
-```
-
-On Windows, activate the environment with
-`.venv\Scripts\activate` before running `maturin` or pytest.
-
-## Run the Suites
-
-Run the core Rust tests while iterating on parser or writer code:
-
-```bash
-cargo test -p hspice-core
-```
-
-Run every Rust crate before submitting a workspace-wide change:
-
-```bash
-cargo test --workspace
-```
-
-Run the Python API and compatibility-wrapper tests after building the native
-extension:
-
-```bash
 python -m pytest tests -v
 ```
 
-The Python suite is split by responsibility:
+| File | Covers |
+|---|---|
+| `tests/test_read.py` | Metadata, reading every example, dtypes, name lookup, selections, windows, threads, `from_bytes`, typed exceptions, truncation |
+| `tests/test_reference.py` | Values compared with reference data from an independent reader (`example/*.pickle`) |
+| `tests/test_stream.py` | Exact chunk sizes, tables, windows, `to_dict`, stream errors |
+| `tests/test_convert.py` | Round trips through raw, sweeps as raw plots, failure cleanup |
 
-```text
-tests/
-├── conftest.py        # paths, fixtures, and compatibility helpers
-├── test_read.py       # basic API and error behavior
-├── test_formats.py    # TR0/AC0/SW0 and 9601/2001 coverage
-├── test_reference.py  # comparison with committed reference data
-├── test_convert.py    # HSPICE-to-SPICE3 conversion
-└── test_stream.py     # chunks, filters, formats, and error behavior
-```
-
-## Focused Commands
+## C
 
 ```bash
-# Rust raw-to-HSPICE reference round trips
-cargo test -p hspice-core test_raw_to_hspice_round_trip -- --exact
-
-# All HSPICE writer unit tests
-cargo test -p hspice-core hspice_writer::tests
-
-# Python conversion tests
-python -m pytest tests/test_convert.py -v
-
-# Python streaming tests
-python -m pytest tests/test_stream.py -v
-
-# One Python test
-python -m pytest \
-  tests/test_stream.py::TestStreamingErrorHandling::test_nonexistent_file -v
+cargo build -p hspice-ffi --release
+cc -Iinclude my_test.c target/release/libhspicetr0parser.a -o my_test   # add -framework CoreFoundation on macOS
 ```
 
-The core round-trip integration test converts each of these reference files to
-SPICE3 raw and back, then compares the generated HSPICE bytes with the source:
+The FFI crate also has Rust tests that call the C functions (`cargo test -p hspice-ffi`).
 
-- `example/test_9601.tr0`
-- `example/test_2001.tr0`
-- `example/test_9601.ac0`
-- `example/test_9601.sw0`
-
-The writer unit tests additionally cover header layout, 8192-byte record
-splitting, AC complex values, parameter-sweep tables, and rejected transient
-complex values.
-
-## CLI Smoke Tests
+## Benchmarks
 
 ```bash
-cargo run -p hspice-cli -- info example/test_9601.tr0
-cargo run -p hspice-cli -- read example/test_9601.ac0 --json
-cargo run -p hspice-cli -- scan example/PinToPinSim.tr0
+cargo bench -p hspice-core --bench decode          # decoder only, synthetic in-memory files
+scripts/bench.sh /path/to/file.tr0 [...]           # whole-file wall time, throughput, peak RSS
 ```
 
-For a conversion smoke test, use a temporary directory so generated files do
-not alter the repository:
-
-```bash
-tmp_dir="$(mktemp -d)"
-cargo run -p hspice-cli -- convert \
-  example/test_9601.tr0 "$tmp_dir/test.raw"
-cargo run -p hspice-cli -- convert \
-  "$tmp_dir/test.raw" "$tmp_dir/test.tr0" --post-version 9601
-cmp example/test_9601.tr0 "$tmp_dir/test.tr0"
-```
-
-## Formatting and Lints
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-## Troubleshooting
-
-### `ModuleNotFoundError: No module named 'hspicetr0parser'`
-
-The PyO3 extension has not been installed into the active environment. Activate
-the virtual environment and run:
-
-```bash
-maturin develop --release
-```
-
-### Tests are skipped because fixtures are missing
-
-Confirm that the binary fixtures and `.pickle` reference files are present in
-`example/`. The tests intentionally skip fixture-dependent cases when those
-files are absent.
-
-### Python code does not reflect recent Rust changes
-
-Re-run `maturin develop --release`; an already installed extension is not
-rebuilt automatically when Rust source changes.
+`scripts/bench.sh` builds `hspice-bench`, which runs `open`, `rows`, `read`, `signal`, `window`, `stream`, and `stream1` in separate processes. For cold-cache numbers, flush the cache first (`sudo purge` on macOS), or use a file larger than RAM.

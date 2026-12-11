@@ -1,0 +1,12 @@
+[package]
+name = "hspice-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Benchmark driver for hspice-core (not published)"
+publish = false
+
+[dependencies]
+hspice-core.workspace = true
+libc.workspace = true

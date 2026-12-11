@@ -1,331 +1,126 @@
-# Python API Documentation
+# Python API (`hspice_tr0_parser`)
 
-This document covers the Python API for `hspicetr0parser`.
+```python
+import hspice_tr0_parser as hs
+```
 
-`hspicetr0parser` is the native PyO3 extension. The repository also ships
-`hspice_tr0_parser.py`, a compatibility wrapper that keeps the deprecated
-`debug` keyword and returns an empty iterator when streaming cannot open or
-parse a file.
+The PyPI distribution is named `hspicetr0parser`; the import name is `hspice_tr0_parser`. Type stubs are included.
 
 ## Installation
 
-Download the `cp312-abi3` wheel matching the host from a GitHub Release. The
-same wheel works with CPython 3.12, 3.13, and 3.14:
+Download the `cp312-abi3` wheel for your platform from a GitHub Release. The same wheel works with CPython 3.12 and later.
 
 ```bash
 python -m pip install ./hspicetr0parser-2.0.0-cp312-abi3-<platform>.whl
 ```
 
-To build from source instead:
+From source:
 
 ```bash
-git clone https://github.com/HaiwenZhang/hspice_tr0_parser.git
-cd hspice_tr0_parser
 pip install maturin numpy
 maturin develop --release
 ```
 
-## Logging
-
-The library uses structured logging via `tracing`. To enable log output, call `init_logging()` before using other functions:
+## Quick start
 
 ```python
-import hspicetr0parser
+f = hs.open("sim.tr0")                 # reads only the header
+f.analysis, f.format, f.scale_name     # 'transient', 'hspice-9601-binary', 'TIME'
+f.signal_names                         # ['v(out', 'v(in', 'i(vdd', ...]
+f.row_count()                          # exact rows when known without decoding, else None
 
-# Initialize logging with desired level
-# Levels: "trace", "debug", "info", "warn", "error"
-hspicetr0parser.init_logging("info")
+vout = f["v(out)"]                     # NumPy array (float32 for 9601 files)
+win = f.signal("v(out)", t0=1e-9, t1=2e-9)
 
-# Now all operations will output logs
-result = hspicetr0parser.read("simulation.tr0")
+wf = f.read(signals=["v(out)", "v(in)"], t0=1e-9, t1=2e-9)
+wf["TIME"], wf["v(out)"]
+
+for chunk in f.stream(chunk_rows=100_000):
+    process(chunk.scale, chunk["v(out)"])
+
+hs.convert("sim.tr0", "sim.raw")
 ```
 
-If `init_logging()` is not called, library tracing output is disabled.
+## Module functions
 
-### Log Levels
+| Function | Returns | Notes |
+|---|---|---|
+| `open(path, io="auto")` | `WaveformFile` | Detects HSPICE binary/ASCII or SPICE3 raw. `io` is `"auto"`, `"mmap"`, or `"read"` |
+| `from_bytes(data)` | `WaveformFile` | Parses data held in memory |
+| `read(path, **options)` | `Waveform` | Same as `open(path).read(**options)` |
+| `convert(input, output, post_version=None)` | `None` | The output extension selects the format (`.raw` or `.trN`/`.acN`/`.swN`). `post_version` is 9601 (default), 2001, or 2013. Data is streamed, and nothing is left at `output` on failure |
+| `init_logging(level="warn")` | `None` | Sends library diagnostics to stderr |
+| `__version__` | `str` | |
 
-| Level   | Description                                                |
-| ------- | ---------------------------------------------------------- |
-| `trace` | Most verbose, includes per-chunk and per-sweep details     |
-| `debug` | Detailed info: file sizes, data block statistics           |
-| `info`  | Key operations: file open, parse complete, conversion done |
-| `warn`  | Warnings only                                              |
-| `error` | Error events                                               |
+## `WaveformFile`
 
-## API Reference
+| Member | Description |
+|---|---|
+| `path`, `title`, `date` | |
+| `analysis` | `"transient"`, `"ac"`, `"dc"`, `"op"`, `"noise"`, or `"unknown"` |
+| `format` | For example `"hspice-9601-binary"`, `"hspice-2001-ascii"`, or `"spice3-binary"` |
+| `scale_name`, `names`, `signal_names` | `names` lists the scale first. `signal_names` leaves it out |
+| `sweep`, `table_count` | Sweep parameter name (or `None`), and the number of tables (sweep points or raw plots) |
+| `row_count(table=0)` | Exact rows when known without decoding, else `None` |
+| `f[name]`, `name in f` | One signal of table 0 |
+| `signal(name, t0=None, t1=None, table=0, dtype=None)` | One signal, optionally windowed |
+| `read(signals=None, t0=None, t1=None, rows=None, table=None, dtype=None, threads=None, strict=False)` | Returns a `Waveform` |
+| `stream(signals=None, chunk_rows=100_000, t0=None, t1=None, rows=None, table=None, dtype=None, strict=False)` | Returns an iterator of `Chunk` |
 
-### `init_logging(level="info")`
+The file can be used as a context manager.
 
-Initialize the logging subsystem. Call once at application startup.
+### Options
+
+- **`signals`**: names to read. The scale is always read. Names match exactly first, then ignoring case and a trailing `)`, so `"V(OUT)"` finds HSPICE's `v(out`.
+- **`t0`, `t1`**: keep rows whose scale value lies in `[t0, t1]`. Either may be omitted. For single-table binary files the window is located through a record index, so the cost depends on the window size, not the file size.
+- **`rows`**: `(start, end)` row numbers within each table.
+- **`table`**: read only this table.
+- **`dtype`**: `None` keeps native precision: `float32`/`complex64` for 9601 data, `float64` for 2001, ASCII, and raw data, and an `f64` scale with `f32` signals for 2013 data. `"float64"` or `np.float64` widens everything.
+- **`threads`**: decoding threads. `None` or `0` chooses automatically: one thread for small files, several for large binary files.
+- **`strict`**: raise `TruncatedError` when the data ends inside a table. Otherwise complete rows are kept and a warning is logged.
+
+Decoding releases the GIL. Arrays are moved into NumPy without copying.
+
+## `Waveform` and `Table`
 
 ```python
-import hspicetr0parser
-
-hspicetr0parser.init_logging("debug")  # Enable debug logging
+wf = f.read()
+wf.names, wf.analysis, wf.scale_name, wf.sweep
+wf.sweep_values            # [None] or one value per table
+len(wf)                    # rows of the first table
+wf["v(out)"]               # column of the first table
+for table in wf.tables:
+    table.sweep_value, len(table), table.scale, table["v(out)"], table.keys(), table.to_dict()
 ```
 
-### `read(filename)`
+`get(name, default=None)` works on `Waveform`, `Table`, and `Chunk`.
 
-Read an HSPICE binary waveform file and return a `WaveformResult` object, or
-`None` if reading fails.
+## `Chunk`
+
+| Attribute | Description |
+|---|---|
+| `index` | Position in the stream |
+| `table`, `sweep_value` | Table the rows belong to |
+| `first_row` | Row number of the first row within its table |
+| `scale_range` | `(first, last)` scale value |
+| `scale`, `chunk[name]`, `keys()`, `to_dict()`, `len(chunk)` | Data |
+
+Each chunk has exactly `chunk_rows` rows, except the last chunk of each table. A chunk never mixes tables.
+
+## Exceptions
+
+```text
+HspiceError
+├── HspiceIOError          (also OSError)
+├── FormatError            (also ValueError)
+│   └── TruncatedError
+├── SignalNotFoundError    (also KeyError)
+└── InvalidArgumentError   (also ValueError)
+```
 
 ```python
-from hspicetr0parser import read
-
-result = read('simulation.tr0')
-print(result.title)        # Simulation title
-print(result.date)         # Date string
-print(result.analysis)     # 'transient', 'ac', 'dc', etc.
-print(result.scale_name)   # 'TIME', 'HERTZ', etc.
+try:
+    wf = hs.read("sim.tr0", signals=["v(nope)"])
+except hs.SignalNotFoundError as error:
+    print(error)
 ```
-
-### `convert_to_raw(input_path, output_path)`
-
-Convert HSPICE file to SPICE3 binary raw format.
-
-```python
-from hspicetr0parser import convert_to_raw
-
-success = convert_to_raw('simulation.tr0', 'output.raw')
-```
-
-### `convert_raw_to_hspice(input_path, output_path, post_version="9601")`
-
-Convert a SPICE3/ngspice binary or ASCII raw file to HSPICE. Use `.trN` for
-transient, `.acN` for AC, and `.swN` for DC output. Version `9601` is the
-compatibility-oriented default and stores `float32`; version `2001` stores
-`float64`; version `2013` stores a `float64` scale and `float32` signals.
-
-```python
-from hspicetr0parser import convert_raw_to_hspice
-
-success = convert_raw_to_hspice('simulation.raw', 'simulation.tr0')
-```
-
-The function returns `True` on success and `False` for parse, validation, or
-write failures. An unsupported `post_version` raises `RuntimeError`.
-
-The writer supports transient, AC, and DC analyses. The output extension must
-match the raw file's analysis, and all vectors must be non-empty, equal length,
-finite, and representable by the selected precision.
-
-### `stream(filename, chunk_size=10000, signals=None)`
-
-Stream large files in chunks for memory efficiency.
-
-```python
-from hspicetr0parser import stream
-
-for chunk in stream('large_file.tr0', chunk_size=50000):
-    print(f"Chunk {chunk['chunk_index']}: {chunk['time_range']}")
-    print(chunk['sweep_index'], chunk['sweep_value'])  # sweep table of this chunk
-    data = chunk['data']  # dict of signal_name -> numpy array
-```
-
-The scale vector is always returned even when `signals` filters dependent
-signals. `chunk_size` is a minimum target because complete HSPICE records are
-consumed. The native extension raises `RuntimeError` on open/header errors;
-`hspice_tr0_parser.stream()` converts that failure into an empty iterator.
-Streaming currently stops at the first data-table end marker, so use `read()`
-to retrieve every table in a parameter sweep.
-
-### `read_raw(filename)`
-
-Read a SPICE3/ngspice raw file (auto-detects binary/ASCII format).
-
-```python
-from hspicetr0parser import read_raw
-
-result = read_raw('simulation.raw')
-print(result.title)
-print(result.analysis)  # 'transient', 'ac', 'dc'
-time = result.get('time')
-vout = result.get('v(out)')
-```
-
-## Classes
-
-### `WaveformResult`
-
-Main result class returned by `read()`.
-
-**Attributes:**
-
-- `title` (str): Simulation title
-- `date` (str): Simulation date
-- `analysis` (str): Analysis type (`'transient'`, `'ac'`, `'dc'`, `'operating'`, `'noise'`)
-- `scale_name` (str): Scale variable name (`'TIME'`, `'HERTZ'`)
-- `sweep_param` (str | None): Sweep parameter name
-- `variables` (list[Variable]): List of variable definitions
-- `tables` (list[DataTable]): Data tables (one per sweep point)
-
-**Methods:**
-
-- `get(name)`: Get signal data by name (returns NumPy array)
-- `var_names()`: Get list of all variable names
-- `num_vars()`: Number of variables
-- `num_sweeps()`: Number of sweep points
-- `has_sweep()`: Whether result has sweep data
-- `__len__()`: Number of data points
-
-### `Variable`
-
-Variable/signal metadata.
-
-**Attributes:**
-
-- `name` (str): Variable name as stored (e.g., `'TIME'`, `'v(out'` for HSPICE)
-- `var_type` (str): Variable type (`'time'`, `'voltage'`, `'current'`, `'frequency'`)
-
-### `DataTable`
-
-One data table per sweep point.
-
-**Attributes:**
-
-- `sweep_value` (float | None): Sweep value for this table
-
-**Methods:**
-
-- `get(name)`: Get signal data by name
-- `keys()`: Get list of signal names
-
-## Examples
-
-### Basic Reading with Logging
-
-```python
-import hspicetr0parser
-
-# Enable info-level logging to see progress
-hspicetr0parser.init_logging("info")
-
-result = hspicetr0parser.read('simulation.tr0')
-
-print(f"Title: {result.title}")
-print(f"Analysis: {result.analysis}")
-print(f"Variables: {result.num_vars()}")
-print(f"Points: {len(result)}")
-
-# List all variables
-for var in result.variables:
-    print(f"  {var.name}: {var.var_type}")
-
-# Get signal data
-time = result.get('TIME')
-vout = result.get('v(out')
-```
-
-### Plotting
-
-```python
-import hspicetr0parser
-import matplotlib.pyplot as plt
-
-result = hspicetr0parser.read('simulation.tr0')
-time = result.get('TIME') * 1e9  # Convert to ns
-
-plt.figure(figsize=(10, 6))
-for var in result.variables:
-    if var.var_type == 'voltage' and var.name != 'TIME':
-        plt.plot(time, result.get(var.name), label=var.name)
-
-plt.xlabel('Time (ns)')
-plt.ylabel('Voltage (V)')
-plt.legend()
-plt.grid(True)
-plt.show()
-```
-
-### Streaming Large Files
-
-```python
-import hspicetr0parser
-import numpy as np
-
-# Enable trace logging for detailed chunk info
-hspicetr0parser.init_logging("trace")
-
-all_time = []
-all_vout = []
-
-for chunk in hspicetr0parser.stream('large_sim.tr0', chunk_size=100000):
-    all_time.append(chunk['data']['TIME'])
-    all_vout.append(chunk['data']['v(out'])
-
-time = np.concatenate(all_time)
-vout = np.concatenate(all_vout)
-print(f"Total points: {len(time)}")
-```
-
-### Working with Sweeps
-
-```python
-import hspicetr0parser
-
-result = hspicetr0parser.read('sweep.tr0')
-
-if result.has_sweep():
-    print(f"Sweep parameter: {result.sweep_param}")
-    for i, table in enumerate(result.tables):
-        print(f"  Sweep {i}: {table.sweep_value}")
-```
-
-### Converting to SPICE3
-
-```python
-import hspicetr0parser
-
-# Enable logging to see conversion progress
-hspicetr0parser.init_logging("info")
-
-if hspicetr0parser.convert_to_raw('hspice.tr0', 'ngspice.raw'):
-    print("Conversion successful!")
-```
-
-### Converting SPICE3 Raw to HSPICE
-
-```python
-import hspicetr0parser
-
-if hspicetr0parser.convert_raw_to_hspice(
-    'ngspice.raw',
-    'hspice.tr0',
-    post_version='2001',
-):
-    print("Conversion successful!")
-```
-
-## Supported Formats
-
-| Format | Read | Write |
-| ------ | ---- | ----- |
-| HSPICE 9007/9601 binary (`.trN`, `.acN`, `.swN`) | Yes | 9601 output |
-| HSPICE 2001 binary (`.trN`, `.acN`, `.swN`) | Yes | Yes |
-| HSPICE 2013 binary (`.trN`, `.acN`, `.swN`) | Yes | Yes |
-| HSPICE ASCII, `.OPTION POST=2` | Yes | No |
-| SPICE3 raw binary | Yes | Yes, from HSPICE via `convert_to_raw` |
-| SPICE3 raw ASCII | Yes | No |
-
-## Requirements
-
-- Python 3.12, 3.13, or 3.14
-- NumPy >= 2.0
-
-## Logging Migration
-
-The native extension does not accept the old `debug` parameter. Use
-`init_logging()` instead:
-
-```python
-# Old (v1.3.x)
-result = read('file.tr0', debug=1)
-
-# New (v1.4.0+)
-init_logging("info")
-result = read('file.tr0')
-```
-
-Code that still imports `hspice_tr0_parser` can temporarily use the deprecated
-`debug` keyword because the compatibility wrapper translates it to
-`init_logging()`.

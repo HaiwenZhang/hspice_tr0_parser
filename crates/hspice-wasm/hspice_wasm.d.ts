@@ -1,148 +1,73 @@
 /**
- * HSPICE Waveform Parser - TypeScript Type Definitions
- * 
- * High-performance WebAssembly library for parsing HSPICE binary files.
- * 
+ * hspice-wasm 2.0: HSPICE and SPICE3 waveform reader for JavaScript.
+ *
  * @example
- * ```typescript
- * import init, { parseHspice, getSignalNames, getSignalData } from 'hspice-wasm';
- * 
- * // Initialize WASM
+ * ```ts
+ * import init, { WaveformFile } from "hspice-wasm";
  * await init();
- * 
- * // Load file as Uint8Array
- * const fileData = new Uint8Array(await file.arrayBuffer());
- * 
- * // Parse the file
- * const result = parseHspice(fileData);
- * console.log(result.title);
- * console.log(result.analysis);
- * console.log(result.variables);
- * 
- * // Access signal data
- * const time = result.tables[0].signals['TIME'];
+ * const file = WaveformFile.fromBytes(new Uint8Array(await blob.arrayBuffer()));
+ * console.log(file.analysis, file.names());
+ * const time = file.signal("TIME");
+ * const vout = file.signal("v(out)", { t0: 1e-9, t1: 2e-9 });
+ * file.free();
  * ```
  */
 
-/** Variable metadata */
-export interface Variable {
-  /** Variable name (e.g., "TIME", "v(out)") */
+/** Real data at the file's precision. */
+export type RealArray = Float32Array | Float64Array;
+
+/** Complex data as separate real and imaginary parts. */
+export interface ComplexArray {
+  re: RealArray;
+  im: RealArray;
+}
+
+export interface ColumnInfo {
   name: string;
-  /** Variable type: "time" | "frequency" | "voltage" | "current" | "unknown" */
-  type: string;
+  /** "time" | "frequency" | "voltage" | "current" | "other" */
+  kind: string;
+  complex: boolean;
 }
 
-/** Data table (one per sweep point) */
-export interface DataTable {
-  /** Sweep value (if swept) */
-  sweepValue: number | null;
-  /** Signal data indexed by name */
-  signals: Record<string, Float64Array>;
-}
-
-/** Parsed waveform result */
-export interface WaveformResult {
-  /** Simulation title */
-  title: string;
-  /** Simulation date */
-  date: string;
-  /** Scale variable name (e.g., "TIME", "HERTZ") */
-  scaleName: string;
-  /** Analysis type: "transient" | "ac" | "dc" | "operating" | "noise" | "unknown" */
-  analysis: string;
-  /** Variable definitions */
-  variables: Variable[];
-  /** Sweep parameter name (if swept) */
-  sweepParam: string | null;
-  /** Data tables (one per sweep point) */
-  tables: DataTable[];
-  /** Number of data points */
-  numPoints: number;
-  /** Number of variables */
-  numVars: number;
-  /** Number of sweep points */
-  numSweeps: number;
+export interface SignalOptions {
+  /** Keep rows whose scale is at least t0. */
+  t0?: number;
+  /** Keep rows whose scale is at most t1. */
+  t1?: number;
+  /** Table (sweep point); default 0. */
+  table?: number;
+  /** Return 64-bit arrays even for 32-bit data. */
+  float64?: boolean;
 }
 
 /**
- * Parse HSPICE binary data.
- * 
- * @param data - Binary file content as Uint8Array
- * @returns Parsed waveform result
- * @throws Error if parsing fails
- * 
- * @example
- * ```typescript
- * const fileData = new Uint8Array(await file.arrayBuffer());
- * const result = parseHspice(fileData);
- * console.log(`Title: ${result.title}`);
- * console.log(`Analysis: ${result.analysis}`);
- * console.log(`Variables: ${result.numVars}`);
- * ```
+ * A parsed waveform file. Errors are thrown as `Error` objects whose `name`
+ * is "FormatError", "TruncatedError", "SignalNotFoundError",
+ * "InvalidArgumentError", or "IOError".
  */
-export function parseHspice(data: Uint8Array): WaveformResult;
+export class WaveformFile {
+  /** Parses the header; the bytes are copied into WASM memory. */
+  static fromBytes(data: Uint8Array): WaveformFile;
+  readonly title: string;
+  readonly date: string;
+  /** "transient" | "ac" | "dc" | "op" | "noise" | "unknown" */
+  readonly analysis: string;
+  /** For example "hspice-9601-binary" or "spice3-ascii". */
+  readonly format: string;
+  readonly scaleName: string;
+  readonly sweep: string | undefined;
+  readonly tableCount: number;
+  /** Every column name, scale first. */
+  names(): string[];
+  columns(): ColumnInfo[];
+  /** Exact rows of a table when known without decoding. */
+  rowCount(table?: number): number | undefined;
+  /** Sweep value of each table (null without a sweep). */
+  sweepValues(): (number | null)[];
+  /** One signal; names match exactly, then ignoring case and a trailing ")". */
+  signal(name: string, options?: SignalOptions): RealArray | ComplexArray;
+  /** Releases WASM memory. */
+  free(): void;
+}
 
-/**
- * Get all signal names from a file.
- * 
- * @param data - Binary file content as Uint8Array
- * @returns Array of signal names
- * 
- * @example
- * ```typescript
- * const names = getSignalNames(fileData);
- * console.log(names); // ["TIME", "v(out)", "i(vin)", ...]
- * ```
- */
-export function getSignalNames(data: Uint8Array): string[];
-
-/**
- * Get specific signal data from a file.
- * 
- * @param data - Binary file content as Uint8Array
- * @param signalName - Name of the signal to retrieve
- * @returns Signal data as Float64Array
- * @throws Error if signal not found
- * 
- * @example
- * ```typescript
- * const time = getSignalData(fileData, 'TIME');
- * const vout = getSignalData(fileData, 'v(out)');
- * ```
- */
-export function getSignalData(data: Uint8Array, signalName: string): Float64Array;
-
-/**
- * Initialize the WASM module.
- * Must be called before using any other functions.
- * 
- * @param moduleOrPath - Optional: WASM module or path to .wasm file
- * @returns Promise that resolves when initialization is complete
- * 
- * @example
- * ```typescript
- * // Default initialization
- * await init();
- * 
- * // Or with custom path
- * await init('/path/to/hspice_wasm_bg.wasm');
- * ```
- */
-export default function init(moduleOrPath?: RequestInfo | URL | WebAssembly.Module): Promise<void>;
-
-/**
- * Parse SPICE3/ngspice raw file data (auto-detects binary/ASCII format).
- * 
- * @param data - Raw file content as Uint8Array
- * @returns Parsed waveform result
- * @throws Error if parsing fails
- * 
- * @example
- * ```typescript
- * const rawData = new Uint8Array(await file.arrayBuffer());
- * const result = parseRaw(rawData);
- * console.log(result.title);
- * const time = result.tables[0].signals['time'];
- * ```
- */
-export function parseRaw(data: Uint8Array): WaveformResult;
+export default function init(input?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module): Promise<void>;

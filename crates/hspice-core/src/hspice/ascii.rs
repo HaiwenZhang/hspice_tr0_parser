@@ -1,13 +1,14 @@
-//! HSPICE ASCII post-processing format (`.OPTION POST=2`).
+//! HSPICE ASCII post format (`.OPTION POST=2`).
 //!
 //! The ASCII header carries the same fixed-width fields as the binary header,
-//! wrapped into 80-character lines. Data values are fixed-width fields with no
-//! separators (for example `0.1000000E+01-.5000000E-03`), wrapped at line
-//! boundaries, and follow the same logical order as binary data.
+//! wrapped into 80-character lines. Data values are fixed-width Fortran
+//! E-format fields with no separators (for example
+//! `0.1000000E+01-.5000000E-03`), wrapped at line boundaries, in the same
+//! logical order as binary data. Fortran drops the `E` when an exponent needs
+//! three digits (`0.1000000-100`); such fields are accepted too.
 
-use crate::types::{Result, WaveformError};
-
-const HEADER_END_MARKER: &[u8] = b"$&%#";
+use crate::error::{Error, Result};
+use crate::hspice::header::{find, HEADER_END_MARKER};
 
 /// Returns whether `data` starts like an HSPICE ASCII post file.
 pub(crate) fn looks_like_ascii(data: &[u8]) -> bool {
@@ -26,20 +27,22 @@ pub(crate) fn looks_like_ascii(data: &[u8]) -> bool {
         .all(|&byte| byte.is_ascii_digit() || byte == b' ')
 }
 
+/// Line width HSPICE uses to wrap the ASCII header.
+const WRAP_WIDTH: usize = 80;
+const TITLE_START: usize = 24;
+const DATE_START: usize = 88;
+const DESCRIPTION_START: usize = 256;
+
 /// Splits an ASCII file into a binary-equivalent header and the data offset.
 ///
 /// HSPICE wraps the binary header layout into 80-character lines; removing the
-/// line breaks restores the fixed field positions. Headers that are not wrapped
-/// that way (count line, title line, date line, then type codes and names, as
-/// some third-party writers emit) are rebuilt into the fixed layout. The
-/// returned header ends before the `$&%#` marker.
+/// line breaks restores the fixed field positions. Headers that are not
+/// wrapped that way (count line, title line, date line, then type codes and
+/// names, as some third-party writers emit) are rebuilt into the fixed layout.
+/// The returned header ends before the `$&%#` marker.
 pub(crate) fn split_header(data: &[u8]) -> Result<(Vec<u8>, usize)> {
-    let marker = data
-        .windows(HEADER_END_MARKER.len())
-        .position(|window| window == HEADER_END_MARKER)
-        .ok_or_else(|| {
-            WaveformError::FormatError("ASCII header end marker $&%# not found".into())
-        })?;
+    let marker = find(data, HEADER_END_MARKER)
+        .ok_or_else(|| Error::header("end marker", "ASCII header end marker $&%# not found"))?;
     let region = &data[..marker];
     let lines: Vec<&[u8]> = region
         .split(|&byte| byte == b'\n')
@@ -61,13 +64,6 @@ pub(crate) fn split_header(data: &[u8]) -> Result<(Vec<u8>, usize)> {
         .map_or(data.len(), |newline| marker + newline + 1);
     Ok((header, data_start))
 }
-
-/// Line width HSPICE uses to wrap the ASCII header.
-const WRAP_WIDTH: usize = 80;
-/// Fixed-layout offsets matching the binary header.
-const TITLE_START: usize = 24;
-const DATE_START: usize = 88;
-const DESCRIPTION_START: usize = 256;
 
 fn rebuild_loose_header(lines: &[&[u8]]) -> Vec<u8> {
     let mut header = vec![b' '; DESCRIPTION_START];
@@ -129,11 +125,13 @@ impl AsciiValues {
                 }
             };
             if !line.len().is_multiple_of(width) {
-                return Err(WaveformError::ParseError(format!(
-                    "ASCII data line at byte {line_start} has {} characters, \
-                     not a multiple of the {width}-character field width",
-                    line.len()
-                )));
+                return Err(Error::corrupt(
+                    line_start as u64,
+                    format!(
+                        "ASCII line has {} characters, not a multiple of the {width}-character field width",
+                        line.len()
+                    ),
+                ));
             }
             for (index, field) in line.chunks(width).enumerate() {
                 out.push(parse_field(field, line_start + index * width)?);
@@ -151,35 +149,56 @@ fn trim_line(line: &[u8]) -> &[u8] {
     &line[..end]
 }
 
-/// Field width is the mantissa through `E` plus a sign and two exponent digits.
+/// Field width is the mantissa (sign, digits, and point) plus the exponent:
+/// `E`, a sign, and two digits, or a sign and three digits without `E`.
+/// Either way the exponent part is four characters.
 fn detect_field_width(line: &[u8], offset: usize) -> Result<usize> {
-    let exponent = line
+    let point = line
         .iter()
-        .position(|&byte| byte == b'E' || byte == b'e')
-        .ok_or_else(|| {
-            WaveformError::ParseError(format!(
-                "ASCII data at byte {offset} is not in exponent notation"
-            ))
-        })?;
+        .position(|&byte| byte == b'.')
+        .ok_or_else(|| Error::corrupt(offset as u64, "ASCII data is not in exponent notation"))?;
+    let exponent = line[point + 1..]
+        .iter()
+        .position(|&byte| matches!(byte, b'E' | b'e' | b'D' | b'd' | b'+' | b'-'))
+        .map(|at| point + 1 + at)
+        .ok_or_else(|| Error::corrupt(offset as u64, "ASCII data is not in exponent notation"))?;
     let width = exponent + 4;
     if width > line.len() {
-        return Err(WaveformError::ParseError(format!(
-            "ASCII data at byte {offset} has a truncated exponent"
-        )));
+        return Err(Error::corrupt(
+            offset as u64,
+            "ASCII data has a truncated exponent",
+        ));
     }
     Ok(width)
 }
 
 fn parse_field(field: &[u8], offset: usize) -> Result<f64> {
-    std::str::from_utf8(field)
-        .ok()
-        .and_then(|text| text.trim().parse::<f64>().ok())
-        .ok_or_else(|| {
-            WaveformError::ParseError(format!(
-                "invalid ASCII value {:?} at byte {offset}",
-                String::from_utf8_lossy(field)
-            ))
-        })
+    let invalid = || {
+        Error::corrupt(
+            offset as u64,
+            format!("invalid ASCII value {:?}", String::from_utf8_lossy(field)),
+        )
+    };
+    let text = std::str::from_utf8(field).map_err(|_| invalid())?.trim();
+    if let Ok(value) = text.parse::<f64>() {
+        return Ok(value);
+    }
+    // Fortran forms: `D` exponents, or a missing `E` before a 3-digit exponent.
+    let normalized = text.replace(['D', 'd'], "E");
+    if let Ok(value) = normalized.parse::<f64>() {
+        return Ok(value);
+    }
+    let sign_at = normalized
+        .char_indices()
+        .skip(1)
+        .filter(|&(_, c)| c == '+' || c == '-')
+        .map(|(index, _)| index)
+        .last()
+        .ok_or_else(invalid)?;
+    let (mantissa, exponent) = normalized.split_at(sign_at);
+    format!("{mantissa}E{exponent}")
+        .parse()
+        .map_err(|_| invalid())
 }
 
 #[cfg(test)]
@@ -240,6 +259,15 @@ mod tests {
             .next_line(b"0.12345E+01-.50000E-03", &mut out)
             .unwrap();
         assert_eq!(out, [1.2345, -0.0005]);
+    }
+
+    #[test]
+    fn decodes_three_digit_exponents_without_e() {
+        let mut out = Vec::new();
+        AsciiValues::new(0)
+            .next_line(b"0.1000000-1000.2500000E+01-.5000000+101", &mut out)
+            .unwrap();
+        assert_eq!(out, [1e-101, 2.5, -0.5e101]);
     }
 
     #[test]

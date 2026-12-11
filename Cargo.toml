@@ -6,6 +6,7 @@ members = [
     "crates/hspice-ffi",
     "crates/hspice-wasm",
     "crates/hspice-cli",
+    "crates/hspice-bench",
 ]
 
 [workspace.package]
@@ -16,8 +17,8 @@ repository = "https://github.com/HaiwenZhang/hspice_tr0_parser"
 
 [workspace.dependencies]
 # Core dependencies
-byteorder = "1.5.0"
 memmap2 = "0.9.9"
+libc = "0.2"
 num-complex = "0.4"
 thiserror = "2.0"
 tracing = "0.1"
@@ -30,8 +31,6 @@ numpy = "0.29"
 # WASM bindings
 wasm-bindgen = "0.2"
 js-sys = "0.3"
-serde = { version = "1.0", features = ["derive"] }
-serde-wasm-bindgen = "0.6"
 serde_json = "1.0"
 
 # CLI

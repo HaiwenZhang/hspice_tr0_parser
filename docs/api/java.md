@@ -1,155 +1,66 @@
-# Java API Documentation
+# Java (JNA)
 
-This document covers the Java API for `hspice-parser`.
+The `java/` directory wraps the C API ([c_cpp.md](c_cpp.md)) with [JNA](https://github.com/java-native-access/jna). The main class is `com.hspice.HspiceFile`.
 
-The Java/JNA layer follows the current read-only C ABI. Format writing and
-conversion are available through the CLI, Rust API, or Python API.
+## Setup
 
-## Installation
+1. Build or download the shared library (`libhspicetr0parser.so`, `.dylib`, or `hspicetr0parser.dll`):
 
-GitHub Releases attach both `hspice-parser-<version>.jar` and a
-`hspice-java-<version>.zip` containing the JAR, Maven POM, README, and license.
-The wrapper uses JNA and does not embed native code, so also download the
-matching `hspice-ffi-<version>-<target>` archive and put its dynamic library on
-the JNA library path.
+   ```bash
+   cargo build -p hspice-ffi --release
+   ```
 
-### Install into a Local Maven Repository
+2. Build the wrapper: `cd java && mvn package`.
+3. Make the library visible to JNA with `-Djna.library.path=/path/to/lib`, or put it on the system library path.
 
-After extracting the Java ZIP:
-
-```bash
-mvn install:install-file \
-  -Dfile=hspice-parser-2.0.0.jar \
-  -DpomFile=pom.xml
-```
-
-Then add it to the application:
-
-```xml
-<dependency>
-    <groupId>com.hspice</groupId>
-    <artifactId>hspice-parser</artifactId>
-    <version>2.0.0</version>
-</dependency>
-```
-
-The release workflow does not publish this artifact to Maven Central.
-
-### Build from Source
-
-```bash
-cd java
-mvn clean package
-```
-
-## API Reference
-
-### `HspiceParser.read(filename)`
-
-Read an HSPICE waveform file.
+## Usage
 
 ```java
-import com.hspice.HspiceParser;
-import com.hspice.WaveformResult;
+import com.hspice.HspiceException;
+import com.hspice.HspiceFile;
+import com.hspice.HspiceLibrary;
 
-try (WaveformResult result = HspiceParser.read("simulation.tr0")) {
-    System.out.println(result.getTitle());
-    System.out.println(result.getAnalysis());
-}
-```
+try (HspiceFile file = HspiceFile.open("sim.tr0")) {
+    System.out.println(file.format() + " " + file.analysis());
+    System.out.println(file.columnNames());          // scale first
 
-### `HspiceParser.readRaw(filename)`
+    long id = file.resolve("v(out)");                // "V(OUT)" also matches "v(out"
+    double[] time = file.readDoubles(0, 0);
+    double[] vout = file.readDoubles(0, id);
 
-Read a SPICE3/ngspice raw file (auto-detects binary/ASCII).
+    long[] window = file.findRows(0, 1e-9, 2e-9);    // {start, count}
+    double[] part = file.readDoubles(0, id, window[0], window[1]);
 
-```java
-try (WaveformResult result = HspiceParser.readRaw("simulation.raw")) {
-    double[] time = result.getRealData("time");
-}
-```
-
-## Classes
-
-### `WaveformResult`
-
-Main result class (implements `AutoCloseable`).
-
-**Methods:**
-
-- `getTitle()` - Simulation title
-- `getDate()` - Simulation date
-- `getAnalysis()` - Analysis type enum
-- `getScaleName()` - Scale variable name
-- `getVariables()` - List of Variable objects
-- `getNumVars()` - Number of variables
-- `getNumPoints()` - Number of data points
-- `getRealData(name)` - Get signal by name
-- `getComplexData(name)` - Get complex signal
-- `hasSweep()` - Check for sweep data
-- `close()` - Free native resources
-
-### `Variable`
-
-Signal metadata.
-
-**Methods:**
-
-- `getName()` - Variable name
-- `getType()` - Variable type (TIME, VOLTAGE, CURRENT, etc.)
-
-### `WaveformResult.AnalysisType`
-
-```java
-enum AnalysisType {
-    TRANSIENT, AC, DC, OPERATING, NOISE, UNKNOWN
-}
-```
-
-### `Variable.VarType`
-
-```java
-enum VarType {
-    TIME, FREQUENCY, VOLTAGE, CURRENT, UNKNOWN
-}
-```
-
-## Example
-
-```java
-import com.hspice.*;
-
-public class Example {
-    public static void main(String[] args) {
-        try (WaveformResult result = HspiceParser.read("simulation.tr0")) {
-            // Metadata
-            System.out.println("Title: " + result.getTitle());
-            System.out.println("Analysis: " + result.getAnalysis());
-
-            // List variables
-            for (Variable var : result.getVariables()) {
-                System.out.println(var.getName() + ": " + var.getType());
-            }
-
-            // Get data
-            double[] time = result.getRealData("TIME");
-            double[] vout = result.getRealData("v(out");
-
-            System.out.printf("Time: %.3e to %.3e%n",
-                time[0], time[time.length - 1]);
-        }
+    if (file.isComplex(id)) {
+        double[] interleaved = file.readComplex(0, id);   // re, im, re, im, ...
     }
+
+    // Bounded memory: chunks of 100 000 rows
+    file.stream(new long[] {id}, 100_000, chunk -> {
+        double[] scale = chunk.values(0);
+        double[] values = chunk.values(id);
+        System.out.println(chunk.table + " " + chunk.firstRow + " " + chunk.rows);
+    });
+} catch (HspiceException e) {
+    if (e.status() == HspiceLibrary.HSPICE_ERR_NOT_FOUND) { /* unknown signal */ }
+    System.err.println(e.getMessage());
 }
+
+HspiceFile.convert("sim.tr0", "sim.raw", 9601);
 ```
 
-## Native Library Setup
+## `HspiceFile`
 
-```bash
-# Linux
-export LD_LIBRARY_PATH=/path/to/lib:$LD_LIBRARY_PATH
+| Method | Description |
+|---|---|
+| `open(path)`, `fromBytes(byte[])` | Open a file; only the header is parsed |
+| `title()`, `date()`, `analysis()`, `format()`, `sweepName()` | Metadata |
+| `columnCount()`, `tableCount()`, `columnName(id)`, `columnNames()`, `isComplex(id)` | Columns (column 0 is the scale) |
+| `resolve(name)` | Column id for a name |
+| `rowCount(table)`, `sweepValue(table)`, `findRows(table, t0, t1)` | Table information |
+| `readDoubles(table, id[, start, count])`, `readFloats(table, id)`, `readComplex(table, id)` | Values |
+| `stream(ids, chunkRows, consumer)` | Streaming. An empty `ids` streams all columns |
+| `convert(input, output, postVersion)`, `version()` | Static helpers |
+| `close()` | Release the native handle (`AutoCloseable`) |
 
-# macOS
-export DYLD_LIBRARY_PATH=/path/to/lib:$DYLD_LIBRARY_PATH
-
-# Or via JVM property
-java -Djna.library.path=/path/to/lib MyApp
-```
+Errors are thrown as `HspiceException`. `status()` returns one of the `HspiceLibrary.HSPICE_ERR_*` codes. A file may be shared across threads. A stream callback runs on the calling thread.

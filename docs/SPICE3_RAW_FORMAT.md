@@ -82,65 +82,47 @@ The library does not currently write ASCII raw files.
 
 ## Library APIs
 
-### Read raw data
+Raw files open through the same entry point as HSPICE files. The format is detected from the content:
 
 ```rust
-let result = hspice_core::read_raw("simulation.raw")?;
-let result_from_memory = hspice_core::read_raw_bytes(&bytes)?;
+let file = hspice_core::WaveformFile::open("simulation.raw")?;
+let waveform = file.read(&hspice_core::ReadOptions::new())?;
 ```
 
-Python and CLI equivalents are:
-
 ```python
-result = hspicetr0parser.read_raw("simulation.raw")
+import hspice_tr0_parser as hs
+wf = hs.read("simulation.raw")
 ```
 
 ```bash
-hspice-cli read-raw simulation.raw --json
+hspice-cli read simulation.raw --json
 ```
+
+Each plot whose variables, complexity, and encoding match the first plot becomes one table. Plots that do not match are skipped with a warning. The scale is always real: for a complex raw file the real part of the scale is kept.
 
 ### Write or convert to raw
 
-`write_spice3_raw()` writes a `WaveformResult` as binary raw. The convenience
-function `read_and_convert()` parses HSPICE and writes raw:
-
 ```rust
-use hspice_core::{read_and_convert, write_spice3_raw};
+use hspice_core::{convert, write_spice3, ConvertOptions};
 
-read_and_convert("simulation.tr0", "simulation.raw")?;
+convert("simulation.tr0", "simulation.raw", &ConvertOptions::new())?;   // streams
 
 let waveform = hspice_core::read("simulation.ac0")?;
-write_spice3_raw(&waveform, "simulation.raw")?;
+write_spice3(&waveform, "simulation.raw")?;
 ```
 
-The writer preserves complex real and imaginary components. If any vector in
-the selected table is complex, the output uses `Flags: complex` and represents
-real vectors with a zero imaginary component.
-
-Only the first `WaveformResult` data table is written to a raw file. Therefore,
-converting an HSPICE parameter sweep with multiple tables does not preserve the
-additional tables in the SPICE3 output.
+The writer keeps the real and imaginary parts of complex data. If any vector is complex, the plot uses `Flags: complex` and real vectors get a zero imaginary part. Each table becomes its own plot, so every point of an HSPICE sweep is kept.
 
 ### Convert raw to HSPICE
 
-Raw-to-HSPICE conversion is available through the Rust, Python, and CLI APIs:
-
 ```rust
-use hspice_core::{convert_raw_to_hspice, PostVersion};
+use hspice_core::{convert, ConvertOptions, PostVersion};
 
-convert_raw_to_hspice(
-    "simulation.raw",
-    "simulation.tr0",
-    PostVersion::V9601,
-)?;
+convert("simulation.raw", "simulation.tr0", &ConvertOptions::new().version(PostVersion::V9601))?;
 ```
 
 ```python
-import hspicetr0parser
-
-ok = hspicetr0parser.convert_raw_to_hspice(
-    "simulation.raw", "simulation.tr0", "9601"
-)
+hs.convert("simulation.raw", "simulation.tr0", post_version=9601)
 ```
 
 ```bash
@@ -156,11 +138,7 @@ The raw plot analysis and HSPICE output extension must agree:
 | AC | `.acN` (commonly `.ac0`) |
 | DC | `.swN` (commonly `.sw0`) |
 
-Operating-point, noise, and unknown analyses cannot currently be written as
-HSPICE. HSPICE output also requires non-empty, equal-length vectors, finite
-values, and variable names that can be normalized to non-empty ASCII names
-without whitespace. See [HSPICE_TR0_FORMAT.md](HSPICE_TR0_FORMAT.md) for the
-record layout and writer constraints.
+Operating-point, noise, and unknown analyses cannot be written as HSPICE. Raw files carry no sweep parameter, so a multi-plot raw file cannot be written as HSPICE. HSPICE output also requires finite values and names that can be normalized to non-empty ASCII without whitespace. See [HSPICE_TR0_FORMAT.md](HSPICE_TR0_FORMAT.md) for the record layout and writer constraints.
 
 ## Generated Raw Compatibility
 
@@ -169,7 +147,7 @@ Files produced by this repository have these properties:
 - `Binary:` data section
 - little-endian `f64` storage
 - `Flags: real` or `Flags: complex`, based on the table vectors
-- one plot and one data table
+- one plot per table
 - standard variable index, name, and type lines
 
 These choices match the subset consumed by this repository's parser and the

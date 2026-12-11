@@ -1,0 +1,121 @@
+{
+  "PinToPinSim.tr0": {
+    "rows": [18023],
+    "sweep_values": [null],
+    "columns": [
+      {"name": "TIME", "complex": false, "fnv64": "474a35e7dc8da035"},
+      {"name": "v(pcb3769626351296_u2_t23", "complex": false, "fnv64": "1f0f57f65aa9128c"},
+      {"name": "v(pcb3769626351296_u2_p21", "complex": false, "fnv64": "e48e2bee01377700"},
+      {"name": "v(pcb3769626351296_u2_r21", "complex": false, "fnv64": "0351e55317a0bd72"},
+      {"name": "v(pcb3769626351296_u2_n23", "complex": false, "fnv64": "27357f4d9f596ae0"},
+      {"name": "v(pcb3769626351296_u2_r22", "complex": false, "fnv64": "06e943833b1a39ef"},
+      {"name": "v(pcb3769626351296_u2_m23", "complex": false, "fnv64": "7af2622450954cd6"},
+      {"name": "v(pcb3769626351296_u2_r23", "complex": false, "fnv64": "31d302bbf6803b91"},
+      {"name": "v(pcb3769626351296_u2_p22", "complex": false, "fnv64": "1be5cea33ff34550"},
+      {"name": "v(pcb3769626351296_u2_n22", "complex": false, "fnv64": "473ba64554039adf"},
+      {"name": "v(pcb3769626351296_u2_m22", "complex": false, "fnv64": "60737edbb15df8d3"},
+      {"name": "v(pcb3769626351296_u2_p20", "complex": false, "fnv64": "902d2f9c1ee6c8e1"},
+      {"name": "v(pcb3769626351296_u47_c2", "complex": false, "fnv64": "13c5046982d9daa0"},
+      {"name": "v(pcb3769626351296_u47_b7", "complex": false, "fnv64": "75c1716991569af5"},
+      {"name": "v(pcb3769626351296_u47_d3", "complex": false, "fnv64": "9d1bfb09f7450622"},
+      {"name": "v(pcb3769626351296_u47_d7", "complex": false, "fnv64": "710eb2251691b4ed"},
+      {"name": "v(pcb3769626351296_u47_d2", "complex": false, "fnv64": "0ea02cf91cb8ba19"},
+      {"name": "v(pcb3769626351296_u47_d8", "complex": false, "fnv64": "ad688bc44fabd0ed"},
+      {"name": "v(pcb3769626351296_u47_e3", "complex": false, "fnv64": "61d8607eaed100eb"},
+      {"name": "v(pcb3769626351296_u47_e7", "complex": false, "fnv64": "39a69d678e2455fb"},
+      {"name": "v(pcb3769626351296_u47_c3", "complex": false, "fnv64": "89e6c27e984427dc"},
+      {"name": "v(pcb3769626351296_u47_b3", "complex": false, "fnv64": "628492201e805112"},
+      {"name": "v(pcb3769626351296_u47_a7", "complex": false, "fnv64": "aebf007911081982"},
+      {"name": "v(pcb3769626351296_u2_t23_in", "complex": false, "fnv64": "44f80bb47501946f"},
+      {"name": "v(nd_en_pcb3769626351296_u2_t23", "complex": false, "fnv64": "1e33de0e41ad8518"},
+      {"name": "v(pcb3769626351296_u2_p21_in", "complex": false, "fnv64": "44f80bb47501946f"},
+      {"name": "v(nd_en_pcb3769626351296_u2_p21", "complex": false, "fnv64": "1e33de0e41ad8518"},
+      {"name": "v(pcb3769626351296_u2_r21_in", "complex": false, "fnv64": "44f80bb47501946f"},
+      {"name": "v(nd_en_pcb3769626351296_u2_r21", "complex": false, "fnv64": "1e33de0e41ad8518"},
+      {"name": "v(pcb3769626351296_u2_n23_in", "complex": false, "fnv64": "44f80bb47501946f"},
+      {"name": "v(nd_en_pcb3769626351296_u2_n23", "complex": false, "fnv64": "1e33de0e41ad8518"},
+      {"name": "v(pcb3769626351296_u2_r22_in", "complex": false, "fnv64": "05c6c1e7809177dd"},
+      {"name": "v(nd_en_pcb3769626351296_u2_r22", "complex": false, "fnv64": "1e33de0e41ad8518"},
+      {"name": "v(pcb3769626351296_u2_m23_in", "complex": false, "fnv64": "44f80bb47501946f"},
+      {"name": "v(nd_en_pcb3769626351296_u2_m23", "complex": false, "fnv64": "1e33de0e41ad8518"},
+      {"name": "v(pcb3769626351296_u2_r23_in", "complex": false, "fnv64": "44f80bb47501946f"},
+      {"name": "v(nd_en_pcb3769626351296_u2_r23", "complex": false, "fnv64": "1e33de0e41ad8518"},
+      {"name": "v(pcb3769626351296_u2_p22_in", "complex": false, "fnv64": "44f80bb47501946f"},
+      {"name": "v(nd_en_pcb3769626351296_u2_p22", "complex": false, "fnv64": "1e33de0e41ad8518"},
+      {"name": "v(pcb3769626351296_u2_n22_in", "complex": false, "fnv64": "1f8033f7bd06d78a"},
+      {"name": "v(nd_en_pcb3769626351296_u2_n22", "complex": false, "fnv64": "1e33de0e41ad8518"},
+      {"name": "v(pcb3769626351296_u2_m22_in", "complex": false, "fnv64": "20e50046f94ad9da"},
+      {"name": "v(nd_en_pcb3769626351296_u2_m22", "complex": false, "fnv64": "1e33de0e41ad8518"},
+      {"name": "v(pcb3769626351296_u2_p20_in", "complex": false, "fnv64": "44f80bb47501946f"},
+      {"name": "v(nd_en_pcb3769626351296_u2_p20", "complex": false, "fnv64": "1e33de0e41ad8518"}
+    ]
+  },
+  "test_9601.tr0": {
+    "rows": [2605],
+    "sweep_values": [null],
+    "columns": [
+      {"name": "TIME", "complex": false, "fnv64": "b718100f04f08b28"},
+      {"name": "v(0", "complex": false, "fnv64": "6f67514b7ceab545"},
+      {"name": "v(vo", "complex": false, "fnv64": "eb7317c79849efb7"},
+      {"name": "v(vs", "complex": false, "fnv64": "5fa06b3a20d9525d"},
+      {"name": "i(vs", "complex": false, "fnv64": "7cb2b6f03148c34e"}
+    ]
+  },
+  "test_2001.tr0": {
+    "rows": [2605],
+    "sweep_values": [null],
+    "columns": [
+      {"name": "TIME", "complex": false, "fnv64": "f7ee740fcc9348ef"},
+      {"name": "v(0", "complex": false, "fnv64": "6f67514b7ceab545"},
+      {"name": "v(vo", "complex": false, "fnv64": "43210860a62fa168"},
+      {"name": "v(vs", "complex": false, "fnv64": "d1952bb1ede16b56"},
+      {"name": "i(vs", "complex": false, "fnv64": "765bc4e1416f4eda"}
+    ]
+  },
+  "test_9601.ac0": {
+    "rows": [41],
+    "sweep_values": [null],
+    "columns": [
+      {"name": "HERTZ", "complex": false, "fnv64": "65e292d466039503"},
+      {"name": "v(0", "complex": true, "fnv64": "42e571fab8b9d665"},
+      {"name": "v(vo", "complex": true, "fnv64": "69ab6efa7b7f9219"},
+      {"name": "v(vs", "complex": true, "fnv64": "6db169e551ec01b8"},
+      {"name": "i(vs", "complex": true, "fnv64": "7453e50562012d48"}
+    ]
+  },
+  "test_9601.sw0": {
+    "rows": [10],
+    "sweep_values": [null],
+    "columns": [
+      {"name": "r1", "complex": false, "fnv64": "b1b06eaa78f59aab"},
+      {"name": "v(0", "complex": false, "fnv64": "f14b84b8290b8965"},
+      {"name": "v(vo", "complex": false, "fnv64": "f14b84b8290b8965"},
+      {"name": "v(vs", "complex": false, "fnv64": "f14b84b8290b8965"},
+      {"name": "i(vs", "complex": false, "fnv64": "f14b84b8290b8965"}
+    ]
+  },
+  "test_2013.sw0": {
+    "rows": [9, 9, 9],
+    "sweep_values": [0.0, 1.0, 2.0],
+    "columns": [
+      {"name": "VOLTS", "complex": false, "fnv64": "d9f59bf1ba4024d0"},
+      {"name": "v(0", "complex": false, "fnv64": "adf383e262937205"},
+      {"name": "v(bias", "complex": false, "fnv64": "f71a5f566f683518"},
+      {"name": "v(in", "complex": false, "fnv64": "d9f59bf1ba4024d0"},
+      {"name": "i(vbias", "complex": false, "fnv64": "adf383e262937205"},
+      {"name": "i(vin", "complex": false, "fnv64": "1232d447f52bba19"}
+    ]
+  },
+  "test_ascii_2001.sw0": {
+    "rows": [9, 9, 9],
+    "sweep_values": [0.0, 1.0, 2.0],
+    "columns": [
+      {"name": "VOLTS", "complex": false, "fnv64": "d9f59bf1ba4024d0"},
+      {"name": "v(0", "complex": false, "fnv64": "adf383e262937205"},
+      {"name": "v(bias", "complex": false, "fnv64": "f71a5f566f683518"},
+      {"name": "v(in", "complex": false, "fnv64": "d9f59bf1ba4024d0"},
+      {"name": "i(vbias", "complex": false, "fnv64": "adf383e262937205"},
+      {"name": "i(vin", "complex": false, "fnv64": "67e1074132a36fc1"}
+    ]
+  }
+}

@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use hspice_core::{
-    read, read_bytes, read_stream_chunked, read_stream_signals, write_hspice, AnalysisType,
-    DataTable, PostVersion, VarType, Variable, VectorData, WaveformResult,
+    read, write_hspice, Analysis, Column, Metadata, PostVersion, ReadOptions, Signal, SignalKind,
+    StreamOptions, Table, Waveform, WaveformFile,
 };
 
 fn example(name: &str) -> PathBuf {
@@ -14,8 +14,28 @@ fn example(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn real(table: &DataTable, index: usize) -> &[f64] {
-    table.vectors[index].as_real_slice().expect("real vector")
+fn real(table: &Table, index: usize) -> Vec<f64> {
+    table
+        .column(hspice_core::SignalId::from_index(index))
+        .and_then(Column::to_f64)
+        .expect("real column")
+        .into_owned()
+}
+
+fn names(waveform: &Waveform) -> Vec<&str> {
+    waveform
+        .metadata()
+        .columns()
+        .iter()
+        .map(|signal| signal.name.as_str())
+        .collect()
+}
+
+fn read_bytes(bytes: &[u8]) -> Waveform {
+    WaveformFile::from_bytes(bytes.to_vec())
+        .unwrap()
+        .read(&ReadOptions::new())
+        .unwrap()
 }
 
 fn assert_close(left: &[f64], right: &[f64]) {
@@ -34,26 +54,35 @@ fn assert_close(left: &[f64], right: &[f64]) {
 
 #[test]
 fn reads_hspice_2013_binary_sweeps() {
-    let result = read(example("test_2013.sw0").to_str().unwrap()).unwrap();
+    let result = read(example("test_2013.sw0")).unwrap();
+    let metadata = result.metadata();
 
-    assert_eq!(result.analysis, AnalysisType::DC);
-    assert_eq!(result.sweep_param.as_deref(), Some("0:vbias"));
+    assert_eq!(metadata.analysis(), Analysis::Dc);
+    assert_eq!(metadata.sweep(), Some("0:vbias"));
     assert_eq!(
-        result.var_names(),
+        names(&result),
         ["VOLTS", "v(0", "v(bias", "v(in", "i(vbias", "i(vin"]
     );
-    assert_eq!(result.num_sweeps(), 3);
-    let sweep_values: Vec<_> = result.tables.iter().map(|t| t.sweep_value).collect();
+    assert_eq!(metadata.columns()[4].kind, SignalKind::Current);
+    assert_eq!(result.tables().len(), 3);
+    let sweep_values: Vec<_> = result.tables().iter().map(Table::sweep_value).collect();
     assert_eq!(sweep_values, [Some(0.0), Some(1.0), Some(2.0)]);
 
     let scale: Vec<f64> = (0..9).map(|step| f64::from(step) * 0.5).collect();
-    for (index, table) in result.tables.iter().enumerate() {
-        assert_eq!(real(table, 0), scale.as_slice());
-        assert_eq!(real(table, 3), scale.as_slice());
+    for (index, table) in result.tables().iter().enumerate() {
+        // 2013 keeps the scale in f64 and signals in f32.
+        assert!(table.scale().unwrap().as_f64().is_some());
+        assert!(table
+            .column(hspice_core::SignalId::from_index(1))
+            .unwrap()
+            .as_f32()
+            .is_some());
+        assert_eq!(real(table, 0), scale);
+        assert_eq!(real(table, 3), scale);
         assert!(real(table, 2).iter().all(|&v| v == index as f64));
     }
     assert_close(
-        real(&result.tables[1], 5),
+        &real(&result.tables()[1], 5),
         &[
             -0.001, -0.0015, -0.002, -0.0025, -0.003, -0.0035, -0.004, -0.0045, -0.005,
         ],
@@ -62,26 +91,25 @@ fn reads_hspice_2013_binary_sweeps() {
 
 #[test]
 fn ascii_post_file_matches_binary_2013_file() {
-    let ascii = read(example("test_ascii_2001.sw0").to_str().unwrap()).unwrap();
-    let binary = read(example("test_2013.sw0").to_str().unwrap()).unwrap();
+    let ascii = read(example("test_ascii_2001.sw0")).unwrap();
+    let binary = read(example("test_2013.sw0")).unwrap();
 
-    assert_eq!(ascii.var_names(), binary.var_names());
-    assert_eq!(ascii.sweep_param, binary.sweep_param);
-    assert_eq!(ascii.analysis, binary.analysis);
-    assert_eq!(ascii.num_sweeps(), binary.num_sweeps());
-    for (a, b) in ascii.tables.iter().zip(&binary.tables) {
-        assert_eq!(a.sweep_value, b.sweep_value);
-        for index in 0..a.vectors.len() {
-            assert_close(real(a, index), real(b, index));
+    assert_eq!(names(&ascii), names(&binary));
+    assert_eq!(ascii.metadata().sweep(), binary.metadata().sweep());
+    assert_eq!(ascii.metadata().analysis(), binary.metadata().analysis());
+    assert_eq!(ascii.tables().len(), binary.tables().len());
+    for (a, b) in ascii.tables().iter().zip(binary.tables()) {
+        assert_eq!(a.sweep_value(), b.sweep_value());
+        for index in 0..ascii.metadata().column_count() {
+            assert_close(&real(a, index), &real(b, index));
         }
     }
 }
 
 #[test]
 fn ascii_bytes_parse_from_memory() {
-    let bytes = std::fs::read(example("test_ascii_2001.sw0")).unwrap();
-    let result = read_bytes(&bytes, "memory.sw0").unwrap();
-    assert_eq!(result.num_sweeps(), 3);
+    let result = read_bytes(&std::fs::read(example("test_ascii_2001.sw0")).unwrap());
+    assert_eq!(result.tables().len(), 3);
     assert_eq!(result.len(), 9);
 }
 
@@ -92,46 +120,64 @@ fn ascii_bytes_parse_from_memory() {
 #[test]
 fn stream_yields_every_sweep_without_mixing_tables() {
     for name in ["test_2013.sw0", "test_ascii_2001.sw0"] {
-        let chunks: Vec<_> = read_stream_chunked(example(name), 4)
+        let file = WaveformFile::open(example(name)).unwrap();
+        let chunks: Vec<_> = file
+            .stream(&StreamOptions::new().chunk_rows(4))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
 
         let mut points = [0_usize; 3];
-        for chunk in &chunks {
-            assert_eq!(chunk.sweep_value, Some(chunk.sweep_index as f64));
-            points[chunk.sweep_index] += chunk.data["VOLTS"].len();
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.index(), index);
+            assert_eq!(chunk.sweep_value(), Some(chunk.table() as f64));
+            assert_eq!(chunk.first_row(), points[chunk.table()] as u64);
+            points[chunk.table()] += chunk.get("VOLTS").unwrap().len();
         }
+        // Chunks are exactly 4 rows except the last of each table.
+        let lengths: Vec<_> = chunks.iter().map(|chunk| chunk.len()).collect();
+        assert_eq!(lengths, [4, 4, 1, 4, 4, 1, 4, 4, 1], "{name}");
         assert_eq!(points, [9, 9, 9], "{name}");
     }
 }
 
 #[test]
 fn stream_signal_filter_returns_only_selected_signals() {
-    let reader = read_stream_signals(example("test_2013.sw0"), &["v(in"], 100).unwrap();
-    for chunk in reader {
+    let file = WaveformFile::open(example("test_2013.sw0")).unwrap();
+    for chunk in file
+        .stream(&StreamOptions::new().signals(["v(in"]))
+        .unwrap()
+    {
         let chunk = chunk.unwrap();
-        let mut keys: Vec<_> = chunk.data.keys().cloned().collect();
-        keys.sort();
-        assert_eq!(keys, ["VOLTS", "v(in"]);
+        let names: Vec<_> = chunk
+            .columns()
+            .map(|(id, _)| chunk.metadata().column(id).unwrap().name.clone())
+            .collect();
+        assert_eq!(names, ["VOLTS", "v(in"]);
     }
 }
 
 #[test]
 fn stream_matches_full_read_for_large_file() {
-    let path = example("PinToPinSim.tr0");
-    let full = read(path.to_str().unwrap()).unwrap();
-    let signal = full.variables[7].name.clone();
-    let streamed: Vec<f64> = read_stream_signals(&path, &[signal.as_str()], 777)
+    let file = WaveformFile::open(example("PinToPinSim.tr0")).unwrap();
+    let full = file.read(&ReadOptions::new()).unwrap();
+    let signal = file.metadata().columns()[7].name.clone();
+    let mut streamed = Vec::new();
+    for chunk in file
+        .stream(
+            &StreamOptions::new()
+                .signals([signal.as_str()])
+                .chunk_rows(777),
+        )
         .unwrap()
-        .flat_map(|chunk| {
-            let chunk = chunk.unwrap();
-            chunk.data[&signal].as_real().unwrap().clone()
-        })
-        .collect();
+    {
+        let chunk = chunk.unwrap();
+        assert!(chunk.len() <= 777);
+        streamed.extend_from_slice(chunk.get(&signal).unwrap().as_f32().unwrap());
+    }
     assert_eq!(
         streamed.as_slice(),
-        full.tables[0].vectors[7].as_real_slice().unwrap()
+        full.get(&signal).unwrap().as_f32().unwrap()
     );
 }
 
@@ -139,27 +185,30 @@ fn stream_matches_full_read_for_large_file() {
 // Writer: POST_VERSION 2013
 // =============================================================================
 
-fn swept_result(points: usize) -> WaveformResult {
-    let table = |sweep: f64| DataTable {
-        sweep_value: Some(sweep),
-        vectors: vec![
-            VectorData::Real((0..points).map(|i| i as f64 * 1e-12 + 1.0).collect()),
-            VectorData::Real((0..points).map(|i| i as f64 * 0.25 + sweep).collect()),
-            VectorData::Real((0..points).map(|i| -(i as f64)).collect()),
-        ],
+fn swept_waveform(points: usize) -> Waveform {
+    let table = |sweep: f64| {
+        Table::new(
+            Some(sweep),
+            vec![
+                Column::F64((0..points).map(|i| i as f64 * 1e-12 + 1.0).collect()),
+                Column::F64((0..points).map(|i| i as f64 * 0.25 + sweep).collect()),
+                Column::F64((0..points).map(|i| -(i as f64)).collect()),
+            ],
+        )
     };
-    WaveformResult {
-        title: "* 2013 writer test".into(),
-        date: "12/11/2026      22:00:00".into(),
-        analysis: AnalysisType::Transient,
-        variables: vec![
-            Variable::with_type("TIME", VarType::Time),
-            Variable::with_type("v(out)", VarType::Voltage),
-            Variable::with_type("i(vdd)", VarType::Current),
+    let metadata = Metadata::new(
+        "* 2013 writer test",
+        Analysis::Transient,
+        vec![
+            Signal::new("TIME").with_kind(SignalKind::Time),
+            Signal::new("v(out)").with_kind(SignalKind::Voltage),
+            Signal::new("i(vdd)").with_kind(SignalKind::Current),
         ],
-        sweep_param: Some("temper".into()),
-        tables: vec![table(25.0), table(85.0)],
-    }
+    )
+    .unwrap()
+    .with_date("12/11/2026      22:00:00")
+    .with_sweep("temper");
+    Waveform::new(metadata, vec![table(25.0), table(85.0)]).unwrap()
 }
 
 fn records(bytes: &[u8]) -> Vec<(i32, Vec<u8>)> {
@@ -177,17 +226,19 @@ fn records(bytes: &[u8]) -> Vec<(i32, Vec<u8>)> {
 
 #[test]
 fn writer_2013_round_trip_keeps_f64_scale_precision() {
-    let result = swept_result(3_000);
-    let path = std::env::temp_dir().join("hspice_core_writer_2013.tr0");
-    write_hspice(&result, path.to_str().unwrap(), PostVersion::V2013).unwrap();
-    let decoded = read(path.to_str().unwrap()).unwrap();
+    let written = swept_waveform(3_000);
+    let dir = std::env::temp_dir().join(format!("hspice_core_writer_2013_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("out.tr0");
+    write_hspice(&written, &path, PostVersion::V2013).unwrap();
+    let decoded = read(&path).unwrap();
 
-    assert_eq!(decoded.num_sweeps(), 2);
-    for (written, read_back) in result.tables.iter().zip(&decoded.tables) {
-        assert_eq!(read_back.sweep_value, written.sweep_value);
+    assert_eq!(decoded.tables().len(), 2);
+    for (written, read_back) in written.tables().iter().zip(decoded.tables()) {
+        assert_eq!(read_back.sweep_value(), written.sweep_value());
         // The scale keeps f64 precision; 1 + 1e-12 steps are lost in f32.
         assert_eq!(real(read_back, 0), real(written, 0));
-        assert_close(real(read_back, 1), real(written, 1));
+        assert_close(&real(read_back, 1), &real(written, 1));
     }
 
     let bytes = std::fs::read(&path).unwrap();
@@ -203,7 +254,7 @@ fn writer_2013_round_trip_keeps_f64_scale_precision() {
             assert!(payload.len() % row_bytes == 0 || payload.len() % row_bytes == 4);
         }
     }
-    std::fs::remove_file(path).ok();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 // =============================================================================
@@ -270,13 +321,13 @@ fn reads_hspice_rea_binary_layouts() {
     ];
     for post_version in [9601, 2013] {
         let bytes = hspice_rea_binary(post_version, &time, &signals);
-        let result = read_bytes(&bytes, "rea.tr0").unwrap();
+        let result = read_bytes(&bytes);
 
-        assert_eq!(result.var_names(), ["TIME", "v(a)", "i(vdd)"]);
-        assert_eq!(result.analysis, AnalysisType::Transient);
-        assert_close(real(&result.tables[0], 0), &time);
-        assert_close(real(&result.tables[0], 1), &signals[0].1);
-        assert_close(real(&result.tables[0], 2), &signals[1].1);
+        assert_eq!(names(&result), ["TIME", "v(a)", "i(vdd)"]);
+        assert_eq!(result.metadata().analysis(), Analysis::Transient);
+        assert_close(&real(&result.tables()[0], 0), &time);
+        assert_close(&real(&result.tables()[0], 1), &signals[0].1);
+        assert_close(&real(&result.tables()[0], 2), &signals[1].1);
     }
 }
 
@@ -294,11 +345,11 @@ fn reads_hspice_rea_ascii_layout() {
     }
     text.push('\n');
 
-    let result = read_bytes(text.as_bytes(), "rea.tr0").unwrap();
-    assert_eq!(result.title, "* HSPICE-REA ASCII Waveform");
-    assert_eq!(result.var_names(), ["TIME", "v(a)", "i(vdd)"]);
-    assert_close(real(&result.tables[0], 0), &[0.0, 1e-9, 2e-9]);
-    assert_close(real(&result.tables[0], 2), &[1e-3, 2e-3, 3e-3]);
+    let result = read_bytes(text.as_bytes());
+    assert_eq!(result.metadata().title(), "* HSPICE-REA ASCII Waveform");
+    assert_eq!(names(&result), ["TIME", "v(a)", "i(vdd)"]);
+    assert_close(&real(&result.tables()[0], 0), &[0.0, 1e-9, 2e-9]);
+    assert_close(&real(&result.tables()[0], 2), &[1e-3, 2e-3, 3e-3]);
 }
 
 /// Formats like C `%.4E` (two-digit exponent).
@@ -308,4 +359,85 @@ fn format_e(value: f64) -> String {
     let exponent: i32 = exponent.parse().unwrap();
     let sign = if exponent < 0 { '-' } else { '+' };
     format!("{mantissa}E{sign}{:02}", exponent.abs())
+}
+
+// =============================================================================
+// Writer: byte-exact reproduction of HSPICE output
+// =============================================================================
+
+#[test]
+fn writer_reproduces_hspice_files_byte_for_byte() {
+    for (name, version) in [
+        ("test_9601.tr0", PostVersion::V9601),
+        ("test_2001.tr0", PostVersion::V2001),
+        ("test_9601.ac0", PostVersion::V9601),
+        ("test_9601.sw0", PostVersion::V9601),
+        ("test_2013.sw0", PostVersion::V2013),
+    ] {
+        let original = std::fs::read(example(name)).unwrap();
+        let waveform = read(example(name)).unwrap();
+        let mut written = Vec::new();
+        hspice_core::write_hspice_to(&waveform, &mut written, version).unwrap();
+        let first_difference = original
+            .iter()
+            .zip(&written)
+            .position(|(a, b)| a != b)
+            .unwrap_or(original.len().min(written.len()));
+        assert!(
+            original == written,
+            "{name}: lengths {} vs {}, first difference at byte {first_difference}",
+            original.len(),
+            written.len()
+        );
+    }
+}
+
+/// Rewrites a little-endian HSPICE binary file as big-endian: record headers
+/// and trailers swap as `i32`, data payloads swap per value, header text stays.
+fn to_big_endian(bytes: &[u8], value_size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut position = 0;
+    let mut in_header = true;
+    while position + 16 <= bytes.len() {
+        for word in bytes[position..position + 16].as_chunks::<4>().0 {
+            let value = i32::from_le_bytes(*word);
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        let size = i32::from_le_bytes(bytes[position + 12..position + 16].try_into().unwrap());
+        let payload = &bytes[position + 16..position + 16 + size as usize];
+        if in_header {
+            out.extend_from_slice(payload);
+            in_header = !payload.windows(4).any(|window| window == b"$&%#");
+        } else {
+            for value in payload.chunks_exact(value_size) {
+                out.extend(value.iter().rev());
+            }
+        }
+        let trailer = position + 16 + size as usize;
+        let value = i32::from_le_bytes(bytes[trailer..trailer + 4].try_into().unwrap());
+        out.extend_from_slice(&value.to_be_bytes());
+        position = trailer + 4;
+    }
+    assert_eq!(position, bytes.len(), "fixture is not plain records");
+    out
+}
+
+#[test]
+fn reads_big_endian_files() {
+    for (name, value_size) in [("test_9601.tr0", 4), ("test_2001.tr0", 8)] {
+        let little = std::fs::read(example(name)).unwrap();
+        let expected = read_bytes(&little);
+        let big = to_big_endian(&little, value_size);
+        assert_ne!(big, little);
+        let file = WaveformFile::from_bytes(big).unwrap();
+        let actual = file.read(&ReadOptions::new()).unwrap();
+        assert_eq!(names(&actual), names(&expected), "{name}");
+        assert_eq!(actual.tables(), expected.tables(), "{name}");
+
+        let mut streamed = 0;
+        for chunk in file.stream(&StreamOptions::new().chunk_rows(1000)).unwrap() {
+            streamed += chunk.unwrap().len();
+        }
+        assert_eq!(streamed, expected.tables()[0].len(), "{name}");
+    }
 }

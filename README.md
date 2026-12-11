@@ -1,153 +1,144 @@
-# hspicetr0parser
+# hspice_tr0_parser
 
 **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
 [![Apache 2.0 License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python 3.12–3.14](https://img.shields.io/badge/Python-3.12%20%7C%203.13%20%7C%203.14-green.svg)](https://www.python.org/)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-green.svg)](https://www.python.org/)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![C API](https://img.shields.io/badge/C_API-Available-blue.svg)](docs/api/c_cpp.md)
 [![Go](https://img.shields.io/badge/Go-CGO-00ADD8.svg)](docs/api/golang.md)
 [![Java](https://img.shields.io/badge/Java-JNA-red.svg)](docs/api/java.md)
 [![WASM](https://img.shields.io/badge/WASM-Browser-purple.svg)](docs/api/wasm.md)
 
-High-performance HSPICE binary file and SPICE3 raw file parser with **Python**, **Rust**, **C/C++**, **Go**, **Java**, **WebAssembly** APIs, and a standalone **command-line tool**.
+A fast reader and writer for HSPICE and SPICE3/ngspice waveform files. It offers **Python**, **Rust**, **C/C++**, **Go**, **Java**, and **WebAssembly** APIs, plus a standalone **command-line tool**.
+
+> **2.0 is a breaking release.** See [docs/MIGRATION_2.md](docs/MIGRATION_2.md).
 
 ## Features
 
-- 🚀 **High Performance**: Memory-mapped I/O with Rust
-- 📦 **Multi-Language**: Python, Rust, C/C++, Go, Java, and WASM from one codebase
-- 🛠️ **Standalone CLI**: One native executable, no Python runtime required
-- 🔄 **Format Conversion**: Convert in both directions between HSPICE and SPICE3/ngspice `.raw`
-- 📊 **Streaming**: Process GB-sized files with minimal memory
-- 📑 **CSV Export**: One-shot dump for downstream analysis
-- 🖥️ **Cross-Platform**: Linux, macOS, Windows, Browser
+- **Fast**: blocked column decoding, multi-threaded reads, and a background read-ahead thread. A 1.9 GB file decodes in 0.2 s from cache, and a 20.6 GB file streams at disk speed.
+- **Lean**: values stay at the file's own precision (`float32` for 9601 files), and streaming memory is bounded by the chunk size. Arrays reach NumPy without copying.
+- **Selective**: read only some signals, a time window, some rows, or one sweep point. Windows are located through a record index, not by scanning the file.
+- **One entry point**: HSPICE binary (9601/2001/2013), HSPICE ASCII (`POST=2`), and SPICE3 raw (binary/ASCII, multi-plot) are detected from the content.
+- **Streaming conversion** between HSPICE and SPICE3 raw. The HSPICE writer reproduces HSPICE's own files byte for byte.
+- **Strict errors**: typed errors in every language. Truncated data keeps its complete rows, or fails in strict mode.
 
-## Supported Formats
+## Supported formats
 
-| Format      | Type           | Extensions       |
-| ----------- | -------------- | ---------------- |
-| HSPICE 9601 | Binary float32 | .tr0, .ac0, .sw0 |
-| HSPICE 2001 | Binary float64 | .tr0, .ac0, .sw0 |
-| HSPICE 2013 | Binary float64 scale, float32 signals | .tr0, .ac0, .sw0 |
-| HSPICE ASCII (`POST=2`) | Fixed-width text (read only) | .tr0, .ac0, .sw0 |
-| SPICE3 Raw  | Binary/ASCII   | .raw             |
+| Format | Values | Extensions |
+|---|---|---|
+| HSPICE 9601 | `f32` | `.trN`, `.acN`, `.swN` |
+| HSPICE 2001 | `f64` | `.trN`, `.acN`, `.swN` |
+| HSPICE 2013 | `f64` scale, `f32` signals | `.trN`, `.acN`, `.swN` |
+| HSPICE ASCII (`POST=2`) | text (read only) | `.trN`, `.acN`, `.swN` |
+| SPICE3 / ngspice raw | binary or ASCII, real or complex | `.raw` |
 
-## API Documentation
+## Quick start
 
-| Language   | Documentation                            |
-| ---------- | ---------------------------------------- |
-| **Python** | [docs/api/python.md](docs/api/python.md) |
-| **Rust**   | [docs/api/rust.md](docs/api/rust.md)     |
-| **C/C++**  | [docs/api/c_cpp.md](docs/api/c_cpp.md)   |
-| **Go**     | [docs/api/golang.md](docs/api/golang.md) |
-| **Java**   | [docs/api/java.md](docs/api/java.md)     |
-| **WASM**   | [docs/api/wasm.md](docs/api/wasm.md)     |
+**Python**
 
-## Release Downloads
+```python
+import hspice_tr0_parser as hs
 
-Pushing a `v*` tag builds one GitHub Release containing:
+f = hs.open("sim.tr0")                          # header only
+print(f.analysis, f.signal_names)
+vout = f["v(out)"]                              # NumPy array
+wf = f.read(signals=["v(out)"], t0=1e-9, t1=2e-9)
+for chunk in f.stream(chunk_rows=100_000):      # bounded memory
+    chunk.scale, chunk["v(out)"]
+hs.convert("sim.tr0", "sim.raw")
+```
 
-- Python `cp312-abi3` wheels compatible with Python 3.12, 3.13, and 3.14
-  on Linux, macOS, and Windows, plus a source distribution.
-- Standalone CLI archives for Linux x86_64/aarch64, macOS Intel/Apple Silicon,
-  and Windows x86_64.
-- C ABI static/dynamic libraries and `hspice_tr0_parser.h` for the same native
-  targets. Go callers use these archives through CGO.
-- An npm-compatible WASM package plus the Java/JNA wrapper JAR and Maven POM.
-- `SHA256SUMS` for every attached artifact.
+**Rust**
 
-GitHub also provides the repository source archives automatically. See
-[docs/RELEASING.md](docs/RELEASING.md) for the asset matrix and release process.
+```rust
+use hspice_core::{ReadOptions, WaveformFile};
 
-## Command-Line Tool
+let file = WaveformFile::open("sim.tr0")?;
+let waveform = file.read(&ReadOptions::new().signals(["v(out)"]).scale_range(1e-9..=2e-9))?;
+let vout = waveform.get("v(out)").unwrap().to_f64();
+```
 
-`hspice-cli` mirrors the Python API as subcommands, so the project is usable
-without any runtime. Prebuilt binaries for Linux / macOS / Windows are attached
-to GitHub Releases; or build from source:
+**CLI**
 
 ```bash
-cargo build -p hspice-cli --release
-./target/release/hspice-cli --help
+hspice-cli info sim.tr0
+hspice-cli read sim.tr0 -s "v(out)" --t0 1e-9 --t1 2e-9 --values > vout.csv
+hspice-cli convert sim.tr0 sim.raw
 ```
 
-| Subcommand          | Description                                                         |
-| ------------------- | ------------------------------------------------------------------- |
-| `info <FILE>`       | Print only the file header (fast, no data read)                     |
-| `read <FILE>`       | Read HSPICE file; `--json` for structured output, `--signal NAME` to dump one signal |
-| `read-raw <FILE>`   | Read SPICE3 raw file (auto binary / ASCII)                          |
-| `convert <IN> <OUT>` | Convert HSPICE ↔ SPICE3 raw; `--post-version 9601\|2001\|2013` for HSPICE output |
-| `stream <FILE>`     | Stream chunks as JSON Lines (`--chunk-size`, `--signal`)            |
-| `export <FILE>`     | Export to CSV (`--output`, `--format auto\|hspice\|raw`, `--signal`, `--delimiter`) |
+## Documentation
 
-Global option: `--log-level trace|debug|info|warn|error` (default `warn`).
+| Topic | Link |
+|---|---|
+| Python | [docs/api/python.md](docs/api/python.md) |
+| Rust | [docs/api/rust.md](docs/api/rust.md) |
+| C / C++ | [docs/api/c_cpp.md](docs/api/c_cpp.md) |
+| Go | [docs/api/golang.md](docs/api/golang.md) |
+| Java | [docs/api/java.md](docs/api/java.md) |
+| WebAssembly | [docs/api/wasm.md](docs/api/wasm.md) |
+| Command line | [docs/CLI.md](docs/CLI.md) |
+| Streaming | [docs/STREAMING_API.md](docs/STREAMING_API.md) |
+| Migrating from 1.x | [docs/MIGRATION_2.md](docs/MIGRATION_2.md) |
+| Architecture | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| File formats | [HSPICE](docs/HSPICE_TR0_FORMAT.md), [SPICE3 raw](docs/SPICE3_RAW_FORMAT.md) |
+| Performance work | [docs/PERFORMANCE_PLAN.md](docs/PERFORMANCE_PLAN.md) |
 
-Examples:
+## Performance
 
-```bash
-hspice-cli info simulation.tr0
-hspice-cli read simulation.tr0 --json | jq .num_points
-hspice-cli convert simulation.tr0 simulation.raw
-hspice-cli convert simulation.raw simulation.tr0
-hspice-cli convert simulation.raw simulation.tr0 --post-version 2001
-hspice-cli export simulation.tr0 --signal TIME --signal "v(out" -o out.csv
-hspice-cli stream huge.tr0 --chunk-size 50000 | process_each_chunk.py
-```
+The machine was an Apple M4 with 16 GB of RAM. All files are HSPICE 9601 transient output. Times are wall time; memory is peak footprint.
 
-Use `.tr0` for transient, `.ac0` for AC, and `.sw0` for DC output. Version
-`9601` is the default because it matches the widest range of WaveView versions;
-`2001` preserves double precision; `2013` keeps the scale in double precision
-and signals in single precision. The writer reproduces the fixed-width
-header and record framing found in `example/`; round-trip tests reproduce the
-9601 TR0, 2001 TR0, 9601 AC0, and 9601 SW0 references byte for byte.
+| Task | 1.x | 2.0 |
+|---|---|---|
+| Read all of a 1.9 GB file (cached) | 2.13 s, 3.8 GB | **0.21 s**, 1.9 GB |
+| Stream all of a 1.9 GB file (cached) | 2.04 s, 111 MB | **0.31 s**, 90 MB |
+| Stream all of a 20.6 GB file (not cached) | 46.6 s, 7.9 GB RSS | **8.7 s**, 78 MB RSS |
+| Read one signal of a 20.6 GB file (not cached) | 31.5 s, 7.9 GB RSS | **8.7 s**, 1.0 GB |
+| Read a 1 % time window of a 20.6 GB file | full scan | **0.19 s** |
 
-## Project Structure
+Reproduce these with `scripts/bench.sh FILE`.
 
-```
-hspice_tr0_parser/
-├── Cargo.toml               # Workspace definition
-├── pyproject.toml           # Python package config
-├── hspice_tr0_parser.py     # Python wrapper
-├── crates/
-│   ├── hspice-core/         # Pure Rust library
-│   ├── hspice-python/       # Python bindings (PyO3)
-│   ├── hspice-ffi/          # C FFI bindings
-│   ├── hspice-wasm/         # WebAssembly bindings
-│   └── hspice-cli/          # Standalone command-line tool
-├── include/                  # C header files
-├── docs/                     # Documentation
-│   ├── ARCHITECTURE.md
-│   └── api/
-├── tests/                    # Python integration tests
-└── example/                  # Example HSPICE files
-```
+## Downloads
+
+Each `v*` GitHub Release contains:
+
+- Python `cp312-abi3` wheels (CPython 3.12 and later) for Linux, macOS, and Windows, plus an sdist.
+- `hspice-cli` archives for Linux x86_64 and aarch64, macOS Intel and Apple Silicon, and Windows x86_64.
+- C libraries with `hspice_tr0_parser.h` for the same targets (also used by Go and Java).
+- An npm-compatible WASM package and the Java/JNA JAR.
+- `SHA256SUMS`.
+
+See [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Building
 
 ```bash
-# Build all Rust crates
-cargo build --release
+cargo build --release                          # all crates
+maturin develop --release                      # Python package into the active venv
+cargo build -p hspice-cli --release            # CLI
+cargo build -p hspice-ffi --release            # C library
+cd crates/hspice-wasm && wasm-pack build --target web --release
 
-# Build Python extension
-maturin develop --release
-
-# Build C static library
-cargo build -p hspice-ffi --release
-
-# Build the standalone CLI
-cargo build -p hspice-cli --release
-
-# Build WASM (requires wasm-pack)
-cd crates/hspice-wasm && wasm-pack build --target web
-
-# Run tests
-cargo test -p hspice-core
-pytest tests/ -v
+cargo test --workspace && python -m pytest tests
 ```
 
-## Architecture
+## Repository layout
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for multi-crate workspace design.
+```text
+crates/hspice-core     Rust library: formats, decoding, I/O, writers
+crates/hspice-python   Python bindings (import hspice_tr0_parser)
+crates/hspice-ffi      C ABI
+crates/hspice-wasm     WebAssembly bindings
+crates/hspice-cli      Command-line tool
+crates/hspice-bench    Benchmark driver (not published)
+python/                Python package sources and type stubs
+include/               C header
+java/                  Java/JNA wrapper
+docs/                  Documentation
+tests/                 Python tests
+example/               Sample HSPICE files and reference data
+```
 
 ## License
 
-Apache License 2.0 - see [LICENSE](LICENSE) file.
+Apache License 2.0. See [LICENSE](LICENSE).
