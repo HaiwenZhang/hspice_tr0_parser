@@ -297,8 +297,8 @@ pub unsafe extern "C" fn hspice_close(file: *mut hspice_file) {
 }
 
 macro_rules! string_getter {
-    ($(#[$doc:meta])* $name:ident, $field:ident) => {
-        $(#[$doc])*
+    ($name:ident, $field:ident, $doc:literal) => {
+        #[doc = $doc]
         ///
         /// # Safety
         ///
@@ -311,18 +311,22 @@ macro_rules! string_getter {
     };
 }
 
+string_getter!(hspice_title, title, "Title, or null for a null handle.");
 string_getter!(
-    /// Title, or null for a null handle.
-    hspice_title, title);
+    hspice_date,
+    date,
+    "Date string as written by the simulator."
+);
 string_getter!(
-    /// Date string as written by the simulator.
-    hspice_date, date);
+    hspice_analysis,
+    analysis,
+    "Analysis: transient, ac, dc, op, noise, or unknown."
+);
 string_getter!(
-    /// "transient", "ac", "dc", "op", "noise", or "unknown".
-    hspice_analysis, analysis);
-string_getter!(
-    /// Format, for example "hspice-9601-binary" or "spice3-ascii".
-    hspice_format, format);
+    hspice_format,
+    format,
+    "Format, for example hspice-9601-binary or spice3-ascii."
+);
 
 /// Sweep parameter name, or null when the file has none.
 ///
