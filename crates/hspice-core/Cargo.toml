@@ -13,10 +13,13 @@ name = "hspice_core"
 
 [dependencies]
 memmap2.workspace = true
-libc.workspace = true
 num-complex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+# Page-cache hints (F_NOCACHE, posix_fadvise); see source.rs.
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

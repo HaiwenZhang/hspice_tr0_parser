@@ -72,17 +72,25 @@ fn parse_args() -> Result<Args, String> {
     Ok(parsed)
 }
 
-/// Peak resident memory of this process in bytes.
-fn peak_rss() -> u64 {
+/// Peak resident memory of this process in MB, where the OS reports it.
+#[cfg(unix)]
+fn peak_rss() -> String {
     // SAFETY: getrusage only writes into the provided struct.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
     let max = u64::try_from(usage.ru_maxrss).unwrap_or(0);
-    if cfg!(target_os = "macos") {
+    // macOS reports bytes, other Unix systems kilobytes.
+    let bytes = if cfg!(target_os = "macos") {
         max
     } else {
         max * 1024
-    }
+    };
+    (bytes >> 20).to_string()
+}
+
+#[cfg(not(unix))]
+fn peak_rss() -> String {
+    "n/a".to_owned()
 }
 
 /// Touches a column so the optimizer cannot drop the work.
@@ -186,7 +194,7 @@ fn main() -> ExitCode {
                 args.command,
                 seconds,
                 bytes / seconds / 1e9,
-                peak_rss() >> 20
+                peak_rss()
             );
             ExitCode::SUCCESS
         }

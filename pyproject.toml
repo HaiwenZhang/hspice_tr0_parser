@@ -30,4 +30,6 @@ manifest-path = "crates/hspice-python/Cargo.toml"
 python-source = "python"
 module-name = "hspice_tr0_parser._core"
 profile = "release"
-locked = true
+# No `locked = true`: the sdist keeps the whole workspace lock file while
+# maturin trims the members, so a locked build from the sdist fails.
+# Release wheel builds pass --locked explicitly.
