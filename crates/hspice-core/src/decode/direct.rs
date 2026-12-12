@@ -18,7 +18,7 @@ use memmap2::Mmap;
 
 use crate::decode::collect::Part;
 use crate::decode::layout::{
-    decode_entry, decode_rows, is_end_marker, ColumnPlan, PlanEntry, RowLayout,
+    decode_rows, decode_views, is_end_marker, ColumnPlan, PlanEntry, RowLayout,
 };
 use crate::error::{Error, Result};
 use crate::hspice::index::RecordIndex;
@@ -41,6 +41,11 @@ const WINDOW_BYTES: usize = 64 << 10;
 
 /// Tasks per thread, so faster cores take more of the work.
 const TASKS_PER_THREAD: usize = 4;
+
+/// Fewest rows decoded straight from a record; shorter runs are copied
+/// together with the row that crosses into the next record, so decoding
+/// is not split into many tiny calls.
+const MIN_BORROWED_ROWS: usize = 8;
 
 /// How rows are located in the file.
 #[derive(Debug, Clone, Copy)]
@@ -150,9 +155,12 @@ impl RowSource<'_> {
             let end = done + window;
             while done < end {
                 let n = step_rows.min(end - done);
-                let want = n * self.row_bytes;
-                let bytes = self.rows(&span, rows.start + done as u64, want, stage);
-                if bytes.len() < want || !visit(done, bytes, n)? {
+                let first = rows.start + done as u64;
+                let offset = done;
+                let complete = self.visit_rows(&span, first, n, stage, |at, bytes, k| {
+                    visit(offset + at, bytes, k)
+                })?;
+                if !complete {
                     return Ok(false);
                 }
                 done += n;
@@ -161,29 +169,70 @@ impl RowSource<'_> {
         Ok(true)
     }
 
-    /// `len` bytes of rows from row `first`, out of `span`: borrowed when
-    /// they are contiguous there, otherwise copied into `stage`. Shorter
-    /// only if the data ends early.
-    fn rows<'s>(
+    /// Calls `visit(offset, bytes, k)` for runs of `k` rows that together
+    /// cover rows `first..first + n` of `span`, `offset` counting from
+    /// `first`. Rows are borrowed from `span` where they are contiguous;
+    /// rows that cross a record boundary are copied into `stage`. Returns
+    /// `false` when the data ends early or `visit` returns `false`.
+    fn visit_rows(
         &self,
-        span: &'s Span<'_>,
+        span: &Span<'_>,
         first: u64,
-        len: usize,
-        stage: &'s mut Vec<u8>,
-    ) -> &'s [u8] {
+        n: usize,
+        stage: &mut Vec<u8>,
+        mut visit: impl FnMut(usize, &[u8], usize) -> Result<bool>,
+    ) -> Result<bool> {
         let data = span.bytes();
-        let logical = first * self.row_bytes as u64;
-        match self.locate {
+        let row_bytes = self.row_bytes as u64;
+        let index = match self.locate {
             Locate::Contiguous { start } => {
-                let begin = clamp_to_usize((start + logical).saturating_sub(span.base), data.len());
-                &data[begin..begin.saturating_add(len).min(data.len())]
+                let begin = (start + first * row_bytes).saturating_sub(span.base);
+                let bytes = usize::try_from(begin)
+                    .ok()
+                    .and_then(|begin| data.get(begin..begin.checked_add(n * self.row_bytes)?));
+                return match bytes {
+                    Some(bytes) => visit(0, bytes, n),
+                    None => Ok(false),
+                };
             }
-            Locate::Records(index) => {
+            Locate::Records(index) => index,
+        };
+        let mut at = 0;
+        while at < n {
+            let logical = (first + at as u64) * row_bytes;
+            let Some((physical, available)) = index.contiguous(logical) else {
+                return Ok(false);
+            };
+            // Whole rows left in this record.
+            let whole = clamp_to_usize(available / row_bytes, n - at);
+            let complete = if whole >= MIN_BORROWED_ROWS {
+                let bytes = physical
+                    .checked_sub(span.base)
+                    .and_then(|begin| usize::try_from(begin).ok())
+                    .and_then(|begin| data.get(begin..begin.checked_add(whole * self.row_bytes)?));
+                let Some(bytes) = bytes else {
+                    return Ok(false);
+                };
+                at += whole;
+                visit(at - whole, bytes, whole)?
+            } else {
+                // The few rows left in this record and the one that crosses
+                // into the next.
+                let k = (whole + 1).min(n - at);
+                let want = k * self.row_bytes;
                 stage.clear();
-                index.copy_logical(data, span.base, logical, len, stage);
-                stage
+                index.copy_logical(data, span.base, logical, want, stage);
+                if stage.len() < want {
+                    return Ok(false);
+                }
+                at += k;
+                visit(at - k, stage, k)?
+            };
+            if !complete {
+                return Ok(false);
             }
         }
+        Ok(true)
     }
 }
 
@@ -284,9 +333,7 @@ fn decode_task(
     let outs = &mut task.outs;
     let rows = task.first..task.first + len as u64;
     let complete = source.for_each_step(rows, step_rows, stage, |done, bytes, n| {
-        for (entry, out) in entries.iter().zip(outs.iter_mut()) {
-            decode_entry(layout, entry, bytes, out.slice(done..done + n))?;
-        }
+        decode_views(layout, entries, bytes, outs, done..done + n)?;
         // The scale is always planned first.
         Ok(!layout.end_marker
             || !outs

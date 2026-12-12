@@ -164,6 +164,17 @@ impl RecordIndex {
         self.segments.get(index)?.locate(logical)
     }
 
+    /// File offset of a logical byte and how many logical bytes follow it
+    /// contiguously, up to the end of its record.
+    pub(crate) fn contiguous(&self, logical: u64) -> Option<(u64, u64)> {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.logical_end() <= logical);
+        let segment = self.segments.get(index)?;
+        let (record, offset) = segment.locate(logical)?;
+        Some((record + 16 + offset, segment.payload - offset))
+    }
+
     /// Reads `len` logical bytes starting at `logical`, across records.
     pub(crate) fn read(&self, source: &Source, logical: u64, len: usize) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(len);
