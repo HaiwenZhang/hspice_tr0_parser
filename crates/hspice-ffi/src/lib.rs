@@ -6,10 +6,14 @@
 //! returned by accessors stay valid until the handle they came from is
 //! closed. See `include/hspice_tr0_parser.h`.
 
-#![deny(unsafe_op_in_unsafe_fn)]
-#![allow(non_camel_case_types)]
-// C entry points take their arguments flat.
-#![allow(clippy::too_many_arguments)]
+#![expect(
+    non_camel_case_types,
+    reason = "C type names follow the header's snake_case convention"
+)]
+#![expect(
+    clippy::too_many_arguments,
+    reason = "C entry points take their arguments flat"
+)]
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CStr, CString};
@@ -31,6 +35,7 @@ use hspice_core::{
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum hspice_status {
+    /// The call succeeded.
     HSPICE_OK = 0,
     /// The file could not be read or written.
     HSPICE_ERR_IO = 1,
@@ -48,7 +53,10 @@ pub enum hspice_status {
     HSPICE_ERR_INTERNAL = 7,
 }
 
-use hspice_status::*;
+use hspice_status::{
+    HSPICE_ERR_ARG, HSPICE_ERR_BUFFER, HSPICE_ERR_FORMAT, HSPICE_ERR_INTERNAL, HSPICE_ERR_IO,
+    HSPICE_ERR_NOT_FOUND, HSPICE_ERR_TRUNCATED, HSPICE_OK,
+};
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -70,6 +78,7 @@ fn status_of(error: &Error) -> hspice_status {
         Error::Truncated { .. } => HSPICE_ERR_TRUNCATED,
         Error::SignalNotFound { .. } => HSPICE_ERR_NOT_FOUND,
         Error::InvalidArgument { .. } => HSPICE_ERR_ARG,
+        Error::Internal { .. } => HSPICE_ERR_INTERNAL,
         _ => HSPICE_ERR_FORMAT,
     }
 }
@@ -169,9 +178,9 @@ pub struct hspice_file {
 }
 
 impl hspice_file {
-    fn new(file: WaveformFile) -> Box<Self> {
+    fn new(file: WaveformFile) -> Self {
         let metadata = file.metadata().clone();
-        Box::new(Self {
+        Self {
             title: c_string(metadata.title()),
             date: c_string(metadata.date()),
             analysis: c_string(&metadata.analysis().to_string()),
@@ -183,7 +192,7 @@ impl hspice_file {
                 .map(|signal| c_string(&signal.name))
                 .collect(),
             file,
-        })
+        }
     }
 
     fn column(&self, id: usize) -> Result<SignalId, hspice_status> {
@@ -229,7 +238,7 @@ fn finish_open(
     match result {
         Ok(file) => {
             // SAFETY: `out` was checked to be non-null by the caller of this helper.
-            unsafe { *out = Box::into_raw(hspice_file::new(file)) };
+            unsafe { *out = Box::into_raw(Box::new(hspice_file::new(file))) };
             HSPICE_OK
         }
         Err(error) => from_error(&error),
@@ -367,10 +376,15 @@ pub unsafe extern "C" fn hspice_table_count(file: *const hspice_file) -> usize {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum hspice_kind {
+    /// Time scale of a transient analysis.
     HSPICE_KIND_TIME = 0,
+    /// Frequency scale of an AC analysis.
     HSPICE_KIND_FREQUENCY = 1,
+    /// A node voltage.
     HSPICE_KIND_VOLTAGE = 2,
+    /// A branch current.
     HSPICE_KIND_CURRENT = 3,
+    /// Anything else, including DC sweep scales.
     HSPICE_KIND_OTHER = 4,
 }
 
@@ -408,7 +422,7 @@ pub unsafe extern "C" fn hspice_column(
                 SignalKind::Frequency => hspice_kind::HSPICE_KIND_FREQUENCY,
                 SignalKind::Voltage => hspice_kind::HSPICE_KIND_VOLTAGE,
                 SignalKind::Current => hspice_kind::HSPICE_KIND_CURRENT,
-                _ => hspice_kind::HSPICE_KIND_OTHER,
+                SignalKind::Other => hspice_kind::HSPICE_KIND_OTHER,
             };
         }
         if let Some(complex) = complex.as_mut() {
@@ -471,7 +485,10 @@ pub unsafe extern "C" fn hspice_row_count(
         let count = match file.file.row_count(table) {
             Some(count) => count,
             None => match file.file.read(&ReadOptions::new().ids([]).table(table)) {
-                Ok(waveform) => waveform.tables()[0].len() as u64,
+                Ok(waveform) => waveform
+                    .tables()
+                    .first()
+                    .map_or(0, |table| table.len() as u64),
                 Err(error) => return from_error(&error),
             },
         };
@@ -507,7 +524,10 @@ pub unsafe extern "C" fn hspice_sweep_value(
         }
         let options = ReadOptions::new().ids([]).table(table).rows(0..1);
         let sweep = match file.file.read(&options) {
-            Ok(waveform) => waveform.tables()[0].sweep_value(),
+            Ok(waveform) => waveform
+                .tables()
+                .first()
+                .and_then(hspice_core::Table::sweep_value),
             Err(error) => return from_error(&error),
         };
         // SAFETY: checked non-null; the caller guarantees they are writable.
@@ -576,29 +596,39 @@ pub unsafe extern "C" fn hspice_find_rows(
 // Reading values
 // ============================================================================
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Want {
-    F32,
-    F64,
-    C64,
+/// A caller buffer, typed by what it receives.
+#[derive(Clone, Copy)]
+enum Out {
+    F32(*mut f32),
+    F64(*mut f64),
+    /// Two doubles (re, im) per row.
+    C64(*mut f64),
+}
+
+impl Out {
+    fn is_null(self) -> bool {
+        match self {
+            Self::F32(out) => out.is_null(),
+            Self::F64(out) | Self::C64(out) => out.is_null(),
+        }
+    }
 }
 
 /// Reads rows `start..start+count` of one column into a caller buffer.
 ///
 /// # Safety
 ///
-/// `out` must hold `capacity` elements of the requested type (complex
-/// values take two doubles each, counted as one element).
+/// `out` must hold `capacity` rows of its type (complex rows take two
+/// doubles each).
 unsafe fn read_into(
     file: *const hspice_file,
     table: usize,
     id: usize,
     start: u64,
     count: u64,
-    out: *mut u8,
+    out: Out,
     capacity: u64,
     written: *mut u64,
-    want: Want,
 ) -> hspice_status {
     out_arg!(written);
     // SAFETY: checked non-null; the caller guarantees it is writable.
@@ -617,7 +647,7 @@ unsafe fn read_into(
             Err(status) => return status,
         };
         let complex = file.file.metadata().columns()[id].complex;
-        if complex != (want == Want::C64) {
+        if complex != matches!(out, Out::C64(_)) {
             return fail(
                 HSPICE_ERR_ARG,
                 if complex {
@@ -627,7 +657,7 @@ unsafe fn read_into(
                 },
             );
         }
-        let precision = if want == Want::F32 {
+        let precision = if matches!(out, Out::F32(_)) {
             Precision::Native
         } else {
             Precision::F64
@@ -641,13 +671,17 @@ unsafe fn read_into(
             Ok(waveform) => waveform,
             Err(error) => return from_error(&error),
         };
-        let Some(values) = waveform.tables()[0].column(column) else {
+        let Some(values) = waveform
+            .tables()
+            .first()
+            .and_then(|table| table.column(column))
+        else {
             return fail(HSPICE_ERR_INTERNAL, "selected column is missing");
         };
-        let rows = values.len() as u64;
+        let rows = values.len();
         // SAFETY: checked non-null above.
-        unsafe { *written = rows };
-        if rows > capacity {
+        unsafe { *written = rows as u64 };
+        if rows as u64 > capacity {
             return fail(
                 HSPICE_ERR_BUFFER,
                 format!("buffer holds {capacity} values; {rows} are needed"),
@@ -656,31 +690,30 @@ unsafe fn read_into(
         if rows > 0 && out.is_null() {
             return fail(HSPICE_ERR_ARG, "out is null");
         }
-        let rows = rows as usize;
-        // SAFETY: the caller guarantees `capacity >= rows` elements at `out`.
+        // SAFETY: `out` is non-null when rows > 0, and the caller guarantees
+        // it holds `capacity >= rows` rows of its type.
         unsafe {
-            match (want, values) {
-                (Want::F32, Column::F32(values)) => {
-                    ptr::copy_nonoverlapping(values.as_ptr(), out.cast::<f32>(), rows);
+            match (out, values) {
+                (Out::F32(out), Column::F32(values)) => {
+                    ptr::copy_nonoverlapping(values.as_ptr(), out, rows);
                 }
-                (Want::F32, Column::F64(values)) => {
-                    let out = std::slice::from_raw_parts_mut(out.cast::<f32>(), rows);
+                (Out::F32(out), Column::F64(values)) => {
+                    let out = std::slice::from_raw_parts_mut(out, rows);
                     for (slot, &value) in out.iter_mut().zip(values) {
-                        #[allow(clippy::cast_possible_truncation)]
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "hspice_read_f32 documents that 64-bit data is rounded"
+                        )]
                         let narrowed = value as f32;
                         *slot = narrowed;
                     }
                 }
-                (Want::F64, Column::F64(values)) => {
-                    ptr::copy_nonoverlapping(values.as_ptr(), out.cast::<f64>(), rows);
+                (Out::F64(out), Column::F64(values)) => {
+                    ptr::copy_nonoverlapping(values.as_ptr(), out, rows);
                 }
-                (Want::C64, Column::C64(values)) => {
+                (Out::C64(out), Column::C64(values)) => {
                     // Complex64 is #[repr(C)] { re, im }.
-                    ptr::copy_nonoverlapping(
-                        values.as_ptr().cast::<f64>(),
-                        out.cast::<f64>(),
-                        2 * rows,
-                    );
+                    ptr::copy_nonoverlapping(values.as_ptr().cast::<f64>(), out, 2 * rows);
                 }
                 _ => return fail(HSPICE_ERR_INTERNAL, "unexpected column type"),
             }
@@ -716,10 +749,9 @@ pub unsafe extern "C" fn hspice_read_f64(
             id,
             start,
             count,
-            out.cast(),
+            Out::F64(out),
             capacity,
             written,
-            Want::F64,
         )
     }
 }
@@ -748,10 +780,9 @@ pub unsafe extern "C" fn hspice_read_f32(
             id,
             start,
             count,
-            out.cast(),
+            Out::F32(out),
             capacity,
             written,
-            Want::F32,
         )
     }
 }
@@ -781,10 +812,9 @@ pub unsafe extern "C" fn hspice_read_c64(
             id,
             start,
             count,
-            out.cast(),
+            Out::C64(out),
             capacity,
             written,
-            Want::C64,
         )
     }
 }
@@ -1048,12 +1078,13 @@ pub unsafe extern "C" fn hspice_convert(
 mod tests {
     use super::*;
 
-    fn example(name: &str) -> CString {
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn example(name: &str) -> Result<CString, std::ffi::NulError> {
         CString::new(format!(
             "{}/../../example/{name}",
             env!("CARGO_MANIFEST_DIR")
         ))
-        .unwrap()
     }
 
     fn last_error() -> String {
@@ -1064,32 +1095,32 @@ mod tests {
     }
 
     #[test]
-    fn open_inspect_read_and_stream() {
+    fn open_inspect_read_and_stream() -> TestResult {
+        let path = example("test_9601.ac0")?;
+        // SAFETY: every pointer passed is null-checked by the callee or
+        // refers to a live local; handles are closed exactly once.
         unsafe {
             let mut file = ptr::null_mut();
-            assert_eq!(
-                hspice_open(example("test_9601.ac0").as_ptr(), &mut file),
-                HSPICE_OK
-            );
+            assert_eq!(hspice_open(path.as_ptr(), &raw mut file), HSPICE_OK);
             assert_eq!(hspice_column_count(file), 5);
-            assert_eq!(
-                CStr::from_ptr(hspice_analysis(file)).to_str().unwrap(),
-                "ac"
-            );
+            assert_eq!(CStr::from_ptr(hspice_analysis(file)).to_str()?, "ac");
 
             let mut id = 0;
-            assert_eq!(hspice_resolve(file, c"V(VO)".as_ptr(), &mut id), HSPICE_OK);
+            assert_eq!(
+                hspice_resolve(file, c"V(VO)".as_ptr(), &raw mut id),
+                HSPICE_OK
+            );
             let (mut name, mut kind, mut complex) =
                 (ptr::null(), hspice_kind::HSPICE_KIND_OTHER, 0);
             assert_eq!(
-                hspice_column(file, id, &mut name, &mut kind, &mut complex),
+                hspice_column(file, id, &raw mut name, &raw mut kind, &raw mut complex),
                 HSPICE_OK
             );
-            assert_eq!(CStr::from_ptr(name).to_str().unwrap(), "v(vo");
+            assert_eq!(CStr::from_ptr(name).to_str()?, "v(vo");
             assert_eq!((kind, complex), (hspice_kind::HSPICE_KIND_VOLTAGE, 1));
 
             let mut rows = 0;
-            assert_eq!(hspice_row_count(file, 0, &mut rows), HSPICE_OK);
+            assert_eq!(hspice_row_count(file, 0, &raw mut rows), HSPICE_OK);
             assert_eq!(rows, 41);
 
             // Too small a buffer reports the size needed.
@@ -1103,7 +1134,7 @@ mod tests {
                 u64::MAX,
                 small.as_mut_ptr(),
                 2,
-                &mut written,
+                &raw mut written,
             );
             assert_eq!((status, written), (HSPICE_ERR_BUFFER, 41));
             let mut values = vec![0.0_f64; 2 * 41];
@@ -1116,40 +1147,40 @@ mod tests {
                     u64::MAX,
                     values.as_mut_ptr(),
                     41,
-                    &mut written
+                    &raw mut written
                 ),
                 HSPICE_OK
             );
             assert!((values[0] - 0.999_960_5).abs() < 1e-6);
             assert_eq!(
-                hspice_read_f64(file, 0, id, 0, 1, values.as_mut_ptr(), 1, &mut written),
+                hspice_read_f64(file, 0, id, 0, 1, values.as_mut_ptr(), 1, &raw mut written),
                 HSPICE_ERR_ARG
             );
 
             let (mut start, mut count) = (0, 0);
             assert_eq!(
-                hspice_find_rows(file, 0, 10.0, 100.0, &mut start, &mut count),
+                hspice_find_rows(file, 0, 10.0, 100.0, &raw mut start, &raw mut count),
                 HSPICE_OK
             );
             assert_eq!((start, count), (10, 11));
 
             let mut stream = ptr::null_mut();
             assert_eq!(
-                hspice_stream_open(file, &id, 1, usize::MAX, 16, &mut stream),
+                hspice_stream_open(file, &raw const id, 1, usize::MAX, 16, &raw mut stream),
                 HSPICE_OK
             );
             hspice_close(file);
             let (mut has, mut total) = (0, 0);
             loop {
-                assert_eq!(hspice_stream_next(stream, &mut has), HSPICE_OK);
+                assert_eq!(hspice_stream_next(stream, &raw mut has), HSPICE_OK);
                 if has == 0 {
                     break;
                 }
                 let mut info = hspice_chunk_info::default();
-                assert_eq!(hspice_chunk_info_get(stream, &mut info), HSPICE_OK);
+                assert_eq!(hspice_chunk_info_get(stream, &raw mut info), HSPICE_OK);
                 let (mut data, mut len) = (ptr::null(), 0);
                 assert_eq!(
-                    hspice_chunk_values(stream, id, &mut data, &mut len),
+                    hspice_chunk_values(stream, id, &raw mut data, &raw mut len),
                     HSPICE_OK
                 );
                 assert_eq!(len, info.rows);
@@ -1158,32 +1189,33 @@ mod tests {
             hspice_stream_close(stream);
             assert_eq!(total, 41);
         }
+        Ok(())
     }
 
     #[test]
-    fn errors_have_status_and_message() {
+    fn errors_have_status_and_message() -> TestResult {
+        let path = example("test_9601.tr0")?;
+        // SAFETY: as in `open_inspect_read_and_stream`.
         unsafe {
             let mut file = ptr::null_mut();
             assert_eq!(
-                hspice_open(c"/nonexistent/x.tr0".as_ptr(), &mut file),
+                hspice_open(c"/nonexistent/x.tr0".as_ptr(), &raw mut file),
                 HSPICE_ERR_IO
             );
             assert!(file.is_null());
             assert!(last_error().contains("x.tr0"), "{}", last_error());
-            assert_eq!(hspice_open(ptr::null(), &mut file), HSPICE_ERR_ARG);
+            assert_eq!(hspice_open(ptr::null(), &raw mut file), HSPICE_ERR_ARG);
 
-            assert_eq!(
-                hspice_open(example("test_9601.tr0").as_ptr(), &mut file),
-                HSPICE_OK
-            );
+            assert_eq!(hspice_open(path.as_ptr(), &raw mut file), HSPICE_OK);
             let mut id = 0;
             assert_eq!(
-                hspice_resolve(file, c"v(none)".as_ptr(), &mut id),
+                hspice_resolve(file, c"v(none)".as_ptr(), &raw mut id),
                 HSPICE_ERR_NOT_FOUND
             );
             let mut rows = 0;
-            assert_eq!(hspice_row_count(file, 7, &mut rows), HSPICE_ERR_ARG);
+            assert_eq!(hspice_row_count(file, 7, &raw mut rows), HSPICE_ERR_ARG);
             hspice_close(file);
         }
+        Ok(())
     }
 }

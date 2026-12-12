@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use tracing::info;
 
+use crate::encode::{self, Check, Field, Part, Rejected, Width};
 use crate::error::{Error, Result};
-use crate::file::{StreamOptions, WaveformFile};
+use crate::file::{StreamOptions, Threads, WaveformFile};
 use crate::model::{Analysis, Column, Metadata, PostVersion, SignalKind, Waveform};
 
 const HEADER_FIXED_BYTES: usize = 256;
@@ -16,6 +17,70 @@ const MAX_HEADER_VARIABLES: usize = 9999;
 const NAME_ALIGNMENT: usize = 16;
 const END_MARKER_F32: f32 = 1.0e30;
 const END_MARKER_F64: f64 = 1.0e30;
+
+/// Bytes of rows encoded per batch, which bounds the memory a write adds.
+const BATCH_BYTES: usize = 16 << 20;
+/// Batches smaller than this are encoded on one thread under
+/// [`Threads::Auto`].
+const ENCODE_PARALLEL_MIN_BYTES: u64 = 4 << 20;
+/// Most threads [`Threads::Auto`] uses for encoding; past this the writes,
+/// not the encoding, set the pace.
+const ENCODE_MAX_THREADS: usize = 8;
+
+/// The columns of a table, each checked to hold at least `rows` values.
+fn present_columns(columns: &[Option<Column>], rows: usize) -> Result<Vec<&Column>> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let column = column
+                .as_ref()
+                .ok_or_else(|| Error::inconsistent("a column is missing"))?;
+            if column.len() < rows {
+                return Err(Error::inconsistent(format!(
+                    "column {index} is shorter than the scale"
+                )));
+            }
+            Ok(column)
+        })
+        .collect()
+}
+
+/// Encodes `rows` rows of `columns` as `fields` in batches of at most
+/// [`BATCH_BYTES`], reusing `block`, and hands each batch to `emit`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a private helper shared by both writers"
+)]
+fn encode_batches(
+    fields: &[Field],
+    row_bytes: usize,
+    columns: &[&Column],
+    rows: usize,
+    threads: Threads,
+    block: &mut Vec<u8>,
+    mut emit: impl FnMut(&[u8]) -> Result<()>,
+    reject: impl Fn(Rejected) -> Error,
+) -> Result<()> {
+    if row_bytes == 0 || !encode::fits(fields, row_bytes) {
+        return Err(Error::Internal {
+            detail: "a row format does not fit its rows",
+        });
+    }
+    let batch_rows = (BATCH_BYTES / row_bytes).max(1);
+    let mut start = 0;
+    while start < rows {
+        let end = rows.min(start + batch_rows);
+        let len = (end - start) * row_bytes;
+        block.resize(len, 0);
+        let threads = threads.resolve(len as u64, ENCODE_PARALLEL_MIN_BYTES, ENCODE_MAX_THREADS);
+        encode::encode_rows(fields, row_bytes, columns, start..end, block, threads)
+            .map_err(&reject)?;
+        emit(block)?;
+        start = end;
+    }
+    Ok(())
+}
 
 // ============================================================================
 // Output files
@@ -48,12 +113,14 @@ impl Output {
             temporary,
             writer,
         } = self;
-        let file = writer
-            .into_inner()
-            .map_err(|error| Error::io_at(&temporary, error.into_error()))?;
-        file.sync_all()
-            .map_err(|error| Error::io_at(&temporary, error))?;
-        drop(file);
+        {
+            // Scoped so the file is closed before the rename (Windows needs it).
+            let file = writer
+                .into_inner()
+                .map_err(|error| Error::io_at(&temporary, error.into_error()))?;
+            file.sync_all()
+                .map_err(|error| Error::io_at(&temporary, error))?;
+        }
         std::fs::rename(&temporary, &path).map_err(|error| Error::io_at(&path, error))
     }
 
@@ -102,6 +169,8 @@ struct HspiceEncoder {
     has_sweep: bool,
     payload: Vec<u8>,
     row: Vec<u8>,
+    block: Vec<u8>,
+    threads: Threads,
 }
 
 fn resolve_analysis(metadata: &Metadata) -> Result<Analysis> {
@@ -277,11 +346,18 @@ fn build_header(
 fn write_record<W: Write>(writer: &mut W, payload: &[u8], item_size: usize) -> Result<()> {
     let byte_count = i32::try_from(payload.len())
         .map_err(|_| Error::inconsistent("HSPICE record is too large"))?;
-    let item_count = i32::try_from(payload.len() / item_size)
+    let item_count = i32::try_from(payload.len() / item_size.max(1))
         .map_err(|_| Error::inconsistent("HSPICE record is too large"))?;
-    for word in [4, item_count, 4, byte_count] {
-        writer.write_all(&word.to_le_bytes())?;
+    let mut head = [0_u8; 16];
+    for (slot, word) in head
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([4, item_count, 4, byte_count])
+    {
+        slot.copy_from_slice(&word.to_le_bytes());
     }
+    writer.write_all(&head)?;
     writer.write_all(payload)?;
     writer.write_all(&byte_count.to_le_bytes())?;
     Ok(())
@@ -292,7 +368,10 @@ fn check_value(value: f64, version: PostVersion, role: Role) -> Result<()> {
         && if role.is_f64(version) {
             value < END_MARKER_F64
         } else {
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "checks the value HSPICE stores as f32"
+            )]
             let encoded = value as f32;
             encoded.is_finite() && encoded < END_MARKER_F32
         };
@@ -330,6 +409,8 @@ impl HspiceEncoder {
             has_sweep: metadata.sweep().is_some(),
             payload: Vec::with_capacity(MAX_RECORD_BYTES),
             row: Vec::new(),
+            block: Vec::new(),
+            threads: Threads::Auto,
         })
     }
 
@@ -338,7 +419,10 @@ impl HspiceEncoder {
         if role.is_f64(self.version) {
             self.row.extend_from_slice(&value.to_le_bytes());
         } else {
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "HSPICE stores these values as f32; check_value ran above"
+            )]
             self.row.extend_from_slice(&(value as f32).to_le_bytes());
         }
         Ok(())
@@ -355,62 +439,133 @@ impl HspiceEncoder {
         Ok(())
     }
 
+    /// The fields of a data row: each value at its version's width, plus
+    /// the imaginary parts AC data stores. Other imaginary parts must be
+    /// zero.
+    fn row_format(&self, columns: &[&Column]) -> (Vec<Field>, usize) {
+        let mut fields = Vec::with_capacity(columns.len() * 2);
+        let mut offset = 0;
+        let check = Check::Below {
+            limit: END_MARKER_F64,
+        };
+        for (index, column) in columns.iter().enumerate() {
+            let role = if index == 0 { Role::Scale } else { Role::Value };
+            let width = if role.is_f64(self.version) {
+                Width::F64
+            } else {
+                Width::F32
+            };
+            let field = Field {
+                column: index,
+                part: Part::Re,
+                width,
+                offset,
+                check,
+            };
+            fields.push(field);
+            offset += width.bytes();
+            if self.analysis == Analysis::Ac && index > 0 {
+                fields.push(Field {
+                    part: Part::Im,
+                    offset,
+                    ..field
+                });
+                offset += width.bytes();
+            } else if matches!(column, Column::C32(_) | Column::C64(_)) {
+                fields.push(Field {
+                    part: Part::Im,
+                    check: Check::Zero,
+                    ..field
+                });
+            }
+        }
+        (fields, offset)
+    }
+
     fn write_rows<W: Write>(
         &mut self,
         writer: &mut W,
         columns: &[Option<Column>],
         rows: usize,
     ) -> Result<()> {
-        let columns: Vec<&Column> = columns
-            .iter()
-            .map(|column| {
-                column
-                    .as_ref()
-                    .ok_or_else(|| Error::inconsistent("a column is missing"))
-            })
-            .collect::<Result<_>>()?;
-        for row in 0..rows {
-            self.row.clear();
-            for (index, column) in columns.iter().enumerate() {
-                let role = if index == 0 { Role::Scale } else { Role::Value };
-                let (re, im) = column.get(row).ok_or_else(|| {
-                    Error::inconsistent(format!("column {index} is shorter than the scale"))
-                })?;
-                self.encode(re, role)?;
-                if self.analysis == Analysis::Ac && index > 0 {
-                    self.encode(im, role)?;
-                } else if im != 0.0 {
-                    return Err(Error::inconsistent(format!(
-                        "complex value in column {index} cannot be written as {} data",
-                        self.analysis
-                    )));
-                }
-            }
-            self.push_row(writer)?;
-        }
-        Ok(())
+        let columns = present_columns(columns, rows)?;
+        let (fields, row_bytes) = self.row_format(&columns);
+        let (version, analysis, threads) = (self.version, self.analysis, self.threads);
+        let reject = |rejected: Rejected| match fields.get(rejected.field) {
+            Some(field) if field.check == Check::Zero => Error::inconsistent(format!(
+                "complex value in column {} cannot be written as {analysis} data",
+                field.column
+            )),
+            _ => Error::inconsistent(format!(
+                "value {} cannot be written in HSPICE {version} format",
+                rejected.value
+            )),
+        };
+        let mut block = std::mem::take(&mut self.block);
+        let written = encode_batches(
+            &fields,
+            row_bytes,
+            &columns,
+            rows,
+            threads,
+            &mut block,
+            |bytes| self.push_rows(writer, bytes, row_bytes),
+            reject,
+        );
+        self.block = block;
+        written
     }
 
-    /// 9601/2001 records are filled to exactly 8192 bytes, splitting rows as
-    /// HSPICE does; 2013 records hold whole rows.
+    /// Appends the encoded row in `self.row`.
     fn push_row<W: Write>(&mut self, writer: &mut W) -> Result<()> {
+        let row = std::mem::take(&mut self.row);
+        let pushed = self.push_rows(writer, &row, row.len());
+        self.row = row;
+        pushed
+    }
+
+    /// Appends encoded rows of `row_bytes` bytes. 9601/2001 records are
+    /// filled to exactly 8192 bytes, splitting rows as HSPICE does; 2013
+    /// records hold whole rows (one row at least).
+    fn push_rows<W: Write>(&mut self, writer: &mut W, rows: &[u8], row_bytes: usize) -> Result<()> {
+        let item = self.version.value_size();
+        let mut rest = rows;
         if self.version == PostVersion::V2013 {
-            if !self.payload.is_empty() && self.payload.len() + self.row.len() > MAX_RECORD_BYTES {
-                self.flush(writer)?;
+            let row_bytes = row_bytes.max(1);
+            while !rest.is_empty() {
+                let room = MAX_RECORD_BYTES.saturating_sub(self.payload.len()) / row_bytes;
+                if room == 0 && !self.payload.is_empty() {
+                    self.flush(writer)?;
+                    continue;
+                }
+                let whole = room.max(1) * row_bytes;
+                let (now, later) = rest.split_at(whole.min(rest.len()));
+                if self.payload.is_empty() && now.len() == whole {
+                    // A full record straight from the rows, without a copy.
+                    write_record(writer, now, item)?;
+                } else {
+                    self.payload.extend_from_slice(now);
+                }
+                rest = later;
             }
-            self.payload.extend_from_slice(&self.row);
             return Ok(());
         }
-        let mut start = 0;
-        while start < self.row.len() {
-            let take = (MAX_RECORD_BYTES - self.payload.len()).min(self.row.len() - start);
-            self.payload
-                .extend_from_slice(&self.row[start..start + take]);
-            start += take;
-            if self.payload.len() == MAX_RECORD_BYTES {
+        if !self.payload.is_empty() {
+            let take = MAX_RECORD_BYTES
+                .saturating_sub(self.payload.len())
+                .min(rest.len());
+            let (now, later) = rest.split_at(take);
+            self.payload.extend_from_slice(now);
+            rest = later;
+            if self.payload.len() >= MAX_RECORD_BYTES {
                 self.flush(writer)?;
             }
         }
+        let (records, remainder) = rest.as_chunks::<MAX_RECORD_BYTES>();
+        for record in records {
+            write_record(writer, record, item)?;
+        }
+        self.payload.extend_from_slice(remainder);
         Ok(())
     }
 
@@ -526,14 +681,16 @@ const POINTS_WIDTH: usize = 20;
 
 struct Spice3Encoder {
     complex: bool,
-    row: Vec<u8>,
+    block: Vec<u8>,
+    threads: Threads,
 }
 
 impl Spice3Encoder {
     fn new(metadata: &Metadata) -> Self {
         Self {
             complex: metadata.columns().iter().any(|signal| signal.complex),
-            row: Vec::new(),
+            block: Vec::new(),
+            threads: Threads::Auto,
         }
     }
 
@@ -545,65 +702,76 @@ impl Spice3Encoder {
         points: Option<u64>,
         written: u64,
     ) -> Result<u64> {
-        let mut text = String::new();
-        text += &format!("Title: {}\n", metadata.title());
-        text += &format!("Date: {}\n", metadata.date());
-        text += &format!("Plotname: {}\n", plot_name(metadata.analysis()));
-        text += &format!("Flags: {}\n", if self.complex { "complex" } else { "real" });
-        text += &format!("No. Variables: {}\n", metadata.column_count());
-        text += "No. Points: ";
-        let points_at = written + text.len() as u64;
-        match points {
-            Some(points) => text += &format!("{points}\n"),
-            None => text += &format!("{:<POINTS_WIDTH$}\n", 0),
-        }
-        text += "Variables:\n";
+        let prefix = format!(
+            "Title: {}\nDate: {}\nPlotname: {}\nFlags: {}\nNo. Variables: {}\nNo. Points: ",
+            metadata.title(),
+            metadata.date(),
+            plot_name(metadata.analysis()),
+            if self.complex { "complex" } else { "real" },
+            metadata.column_count(),
+        );
+        let points_at = written + prefix.len() as u64;
+        // An unknown count is written as a padded 0 and patched at the end.
+        let points = points.map_or_else(
+            || format!("{:<POINTS_WIDTH$}", 0),
+            |points| points.to_string(),
+        );
+        write!(writer, "{prefix}{points}\nVariables:\n")?;
         for (index, signal) in metadata.columns().iter().enumerate() {
             let kind = match signal.kind {
                 SignalKind::Other => "voltage",
                 kind => kind.as_str(),
             };
-            text += &format!("\t{index}\t{}\t{kind}\n", signal.name);
+            writeln!(writer, "\t{index}\t{}\t{kind}", signal.name)?;
         }
-        text += "Binary:\n";
-        writer.write_all(text.as_bytes())?;
+        writer.write_all(b"Binary:\n")?;
         Ok(points_at)
     }
 
+    /// Writes rows of `f64` values; complex data stores every column as a
+    /// (real, imaginary) pair, the scale included.
     fn write_rows<W: Write>(
         &mut self,
         writer: &mut W,
         columns: &[Option<Column>],
         rows: usize,
     ) -> Result<()> {
-        let columns: Vec<&Column> = columns
-            .iter()
-            .map(|column| {
-                column
-                    .as_ref()
-                    .ok_or_else(|| Error::inconsistent("a column is missing"))
-            })
-            .collect::<Result<_>>()?;
-        for row in 0..rows {
-            self.row.clear();
-            for (index, column) in columns.iter().enumerate() {
-                let (re, im) = column.get(row).ok_or_else(|| {
-                    Error::inconsistent(format!("column {index} is shorter than the scale"))
-                })?;
-                self.row.extend_from_slice(&re.to_le_bytes());
-                if self.complex {
-                    // The complex flag applies to every column, the scale included.
-                    self.row.extend_from_slice(&im.to_le_bytes());
-                }
+        let columns = present_columns(columns, rows)?;
+        let step = if self.complex { 16 } else { 8 };
+        let mut fields = Vec::with_capacity(columns.len() * 2);
+        for index in 0..columns.len() {
+            let field = Field {
+                column: index,
+                part: Part::Re,
+                width: Width::F64,
+                offset: index * step,
+                check: Check::Any,
+            };
+            fields.push(field);
+            if self.complex {
+                fields.push(Field {
+                    part: Part::Im,
+                    offset: field.offset + 8,
+                    ..field
+                });
             }
-            writer.write_all(&self.row)?;
         }
-        Ok(())
+        let mut block = std::mem::take(&mut self.block);
+        let written = encode_batches(
+            &fields,
+            columns.len() * step,
+            &columns,
+            rows,
+            self.threads,
+            &mut block,
+            |bytes| writer.write_all(bytes).map_err(Error::from),
+            |_| Error::Internal {
+                detail: "a SPICE3 value was refused",
+            },
+        );
+        self.block = block;
+        written
     }
-}
-
-fn byte_len(text: &str) -> u64 {
-    text.len() as u64
 }
 
 /// Writes a waveform as SPICE3 binary raw data to any writer, one plot per
@@ -625,7 +793,6 @@ pub fn write_spice3_to<W: Write>(waveform: &Waveform, writer: &mut W) -> Result<
         encoder.write_rows(writer, table.raw_columns(), rows)?;
         written += (rows * metadata.column_count() * if encoder.complex { 16 } else { 8 }) as u64;
     }
-    let _ = byte_len;
     Ok(())
 }
 
@@ -650,6 +817,7 @@ pub fn write_spice3(waveform: &Waveform, path: impl AsRef<Path>) -> Result<()> {
 pub struct ConvertOptions {
     version: PostVersion,
     chunk_rows: usize,
+    threads: Threads,
 }
 
 impl Default for ConvertOptions {
@@ -657,6 +825,7 @@ impl Default for ConvertOptions {
         Self {
             version: PostVersion::V9601,
             chunk_rows: 1 << 16,
+            threads: Threads::Auto,
         }
     }
 }
@@ -679,6 +848,13 @@ impl ConvertOptions {
     #[must_use]
     pub fn chunk_rows(mut self, rows: usize) -> Self {
         self.chunk_rows = rows.max(1);
+        self
+    }
+
+    /// Threads for decoding and encoding; [`Threads::Auto`] by default.
+    #[must_use]
+    pub const fn threads(mut self, threads: Threads) -> Self {
+        self.threads = threads;
         self
     }
 }
@@ -706,10 +882,16 @@ pub fn convert(
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let mut chunks = file.stream(&StreamOptions::new().chunk_rows(options.chunk_rows))?;
+    let mut chunks = file.stream(
+        &StreamOptions::new()
+            .chunk_rows(options.chunk_rows)
+            .threads(options.threads),
+    )?;
+    let mut chunk = chunks.empty_chunk();
 
     if extension == "raw" {
         let mut encoder = Spice3Encoder::new(&metadata);
+        encoder.threads = options.threads;
         return with_output(output, |writer| {
             let mut current: Option<(usize, u64, u64)> = None; // table, points offset, rows
             let mut written = 0_u64;
@@ -723,7 +905,7 @@ pub fn convert(
                     }
                     Ok(())
                 };
-            while let Some(chunk) = chunks.next_chunk()? {
+            while chunks.next_into(&mut chunk)? {
                 if current.is_none_or(|(table, ..)| table != chunk.table()) {
                     finish(writer, current.take())?;
                     let mut header = Vec::new();
@@ -733,8 +915,7 @@ pub fn convert(
                     current = Some((chunk.table(), at, 0));
                 }
                 let rows = chunk.len();
-                let columns: Vec<Option<Column>> = chunk.into_columns();
-                encoder.write_rows(writer, &columns, rows)?;
+                encoder.write_rows(writer, &chunk.columns, rows)?;
                 written +=
                     (rows * metadata.column_count() * if encoder.complex { 16 } else { 8 }) as u64;
                 if let Some(state) = current.as_mut() {
@@ -755,8 +936,9 @@ pub fn convert(
     let tables = file.table_count();
     with_output(output, |writer| {
         let mut encoder = HspiceEncoder::begin(writer, &metadata, options.version, tables)?;
+        encoder.threads = options.threads;
         let mut current = None;
-        while let Some(chunk) = chunks.next_chunk()? {
+        while chunks.next_into(&mut chunk)? {
             if current != Some(chunk.table()) {
                 if current.is_some() {
                     encoder.end_table(writer)?;
@@ -765,7 +947,7 @@ pub fn convert(
                 current = Some(chunk.table());
             }
             let rows = chunk.len();
-            encoder.write_rows(writer, &chunk.into_columns(), rows)?;
+            encoder.write_rows(writer, &chunk.columns, rows)?;
         }
         if current.is_some() {
             encoder.end_table(writer)?;
@@ -780,7 +962,9 @@ mod tests {
     use crate::file::{ReadOptions, WaveformFile};
     use crate::model::{Complex64, Signal, Table};
 
-    fn transient(points: usize) -> Waveform {
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn transient(points: u32) -> Result<Waveform> {
         let metadata = Metadata::new(
             "* generated test",
             Analysis::Transient,
@@ -789,32 +973,28 @@ mod tests {
                 Signal::new("v(out)"),
                 Signal::new("i(vdd)"),
             ],
-        )
-        .unwrap()
+        )?
         .with_date("08/01/2026      12:00:00");
         let table = Table::new(
             None,
             vec![
-                Column::F64((0..points).map(|v| v as f64).collect()),
-                Column::F64((0..points).map(|v| v as f64 * 2.0).collect()),
-                Column::F64((0..points).map(|v| -(v as f64)).collect()),
+                Column::F64((0..points).map(f64::from).collect()),
+                Column::F64((0..points).map(|v| f64::from(v) * 2.0).collect()),
+                Column::F64((0..points).map(|v| -f64::from(v)).collect()),
             ],
         );
-        Waveform::new(metadata, vec![table]).unwrap()
+        Waveform::new(metadata, vec![table])
     }
 
-    fn round_trip(waveform: &Waveform, version: PostVersion) -> Waveform {
+    fn round_trip(waveform: &Waveform, version: PostVersion) -> Result<Waveform> {
         let mut bytes = Vec::new();
-        write_hspice_to(waveform, &mut bytes, version).unwrap();
-        WaveformFile::from_bytes(bytes)
-            .unwrap()
-            .read(&ReadOptions::new())
-            .unwrap()
+        write_hspice_to(waveform, &mut bytes, version)?;
+        WaveformFile::from_bytes(bytes)?.read(&ReadOptions::new())
     }
 
     #[test]
-    fn transient_round_trip_preserves_names_and_values() {
-        let decoded = round_trip(&transient(3000), PostVersion::V9601);
+    fn transient_round_trip_preserves_names_and_values() -> TestResult {
+        let decoded = round_trip(&transient(3000)?, PostVersion::V9601)?;
         let names: Vec<_> = decoded
             .metadata()
             .columns()
@@ -824,30 +1004,31 @@ mod tests {
         assert_eq!(names, ["TIME", "v(out", "i(vdd"]);
         assert_eq!(decoded.len(), 3000);
         assert_eq!(decoded.metadata().columns()[2].kind, SignalKind::Current);
+        Ok(())
     }
 
     #[test]
-    fn header_matches_reference_field_layout() {
-        let waveform = transient(1);
-        let names = hspice_names(waveform.metadata(), Analysis::Transient).unwrap();
+    fn header_matches_reference_field_layout() -> TestResult {
+        let waveform = transient(1)?;
+        let names = hspice_names(waveform.metadata(), Analysis::Transient)?;
         let header = build_header(
             waveform.metadata(),
             Analysis::Transient,
             PostVersion::V9601,
             &names,
             1,
-        )
-        .unwrap();
+        )?;
         assert_eq!(&header[..24], b"00030000000000009601    ");
         assert_eq!(&header[256..288], b"          1       1       8     ");
         assert_eq!(
             &header[288..336],
             b"TIME            v(out           i(vdd           "
         );
+        Ok(())
     }
 
     #[test]
-    fn ac_round_trip_preserves_complex_signal() {
+    fn ac_round_trip_preserves_complex_signal() -> TestResult {
         let metadata = Metadata::new(
             "AC test",
             Analysis::Ac,
@@ -855,8 +1036,7 @@ mod tests {
                 Signal::new("frequency"),
                 Signal::new("v(out)").complex(true),
             ],
-        )
-        .unwrap();
+        )?;
         let table = Table::new(
             None,
             vec![
@@ -864,51 +1044,52 @@ mod tests {
                 Column::C64(vec![Complex64::new(2.0, -3.0)]),
             ],
         );
-        let waveform = Waveform::new(metadata, vec![table]).unwrap();
-        let decoded = round_trip(&waveform, PostVersion::V2001);
+        let waveform = Waveform::new(metadata, vec![table])?;
+        let decoded = round_trip(&waveform, PostVersion::V2001)?;
         assert_eq!(
             decoded.tables()[0]
                 .column(crate::SignalId::from_index(1))
-                .unwrap()
+                .ok_or("column 1 is missing")?
                 .as_c64(),
             Some(&[Complex64::new(2.0, -3.0)][..])
         );
+        Ok(())
     }
 
     #[test]
-    fn sweeps_round_trip_in_every_version() {
-        let mut tables = transient(2).into_tables();
-        let first = tables.pop().unwrap();
-        let columns: Vec<Column> = first
+    fn sweeps_round_trip_in_every_version() -> TestResult {
+        let mut tables = transient(2)?.into_tables();
+        let first = tables.pop().ok_or("no tables")?;
+        let columns = first
             .into_columns()
             .into_iter()
-            .map(Option::unwrap)
-            .collect();
+            .map(|column| column.ok_or("missing column"))
+            .collect::<Result<Vec<Column>, _>>()?;
         let tables = vec![
             Table::new(Some(1.0), columns.clone()),
             Table::new(Some(2.0), columns),
         ];
-        let metadata = transient(1)
+        let metadata = transient(1)?
             .metadata()
             .as_ref()
             .clone()
             .with_sweep("corner");
-        let waveform = Waveform::new(metadata, tables).unwrap();
+        let waveform = Waveform::new(metadata, tables)?;
         for version in [PostVersion::V9601, PostVersion::V2001, PostVersion::V2013] {
-            let decoded = round_trip(&waveform, version);
+            let decoded = round_trip(&waveform, version)?;
             let sweeps: Vec<_> = decoded.tables().iter().map(Table::sweep_value).collect();
             assert_eq!(sweeps, [Some(1.0), Some(2.0)], "{version}");
         }
+        Ok(())
     }
 
     #[test]
-    fn complex_transient_values_are_rejected() {
+    fn complex_transient_values_are_rejected() -> TestResult {
         let metadata = Metadata::new(
             "t",
             Analysis::Transient,
             vec![Signal::new("TIME"), Signal::new("v(a").complex(true)],
-        )
-        .unwrap();
+        )?;
         let table = Table::new(
             None,
             vec![
@@ -916,41 +1097,46 @@ mod tests {
                 Column::C64(vec![Complex64::new(1.0, 2.0)]),
             ],
         );
-        let waveform = Waveform::new(metadata, vec![table]).unwrap();
-        let error = write_hspice_to(&waveform, &mut Vec::new(), PostVersion::V9601).unwrap_err();
+        let waveform = Waveform::new(metadata, vec![table])?;
+        let error = write_hspice_to(&waveform, &mut Vec::new(), PostVersion::V9601)
+            .err()
+            .ok_or("expected an error")?;
         assert!(
             error.to_string().contains("cannot be written as transient"),
             "{error}"
         );
+        Ok(())
     }
 
     #[test]
-    fn spice3_writes_one_plot_per_table() {
-        let metadata = transient(1)
+    fn spice3_writes_one_plot_per_table() -> TestResult {
+        let metadata = transient(1)?
             .metadata()
             .as_ref()
             .clone()
             .with_sweep("corner");
-        let columns: Vec<Column> = transient(3)
+        let columns = transient(3)?
             .into_tables()
-            .remove(0)
+            .into_iter()
+            .next()
+            .ok_or("no tables")?
             .into_columns()
             .into_iter()
-            .map(Option::unwrap)
-            .collect();
+            .map(|column| column.ok_or("missing column"))
+            .collect::<Result<Vec<Column>, _>>()?;
         let waveform = Waveform::new(
             metadata,
             vec![
                 Table::new(Some(1.0), columns.clone()),
                 Table::new(Some(2.0), columns),
             ],
-        )
-        .unwrap();
+        )?;
         let mut bytes = Vec::new();
-        write_spice3_to(&waveform, &mut bytes).unwrap();
-        let decoded = WaveformFile::from_bytes(bytes).unwrap();
+        write_spice3_to(&waveform, &mut bytes)?;
+        let decoded = WaveformFile::from_bytes(bytes)?;
         assert_eq!(decoded.table_count(), 2);
-        let read = decoded.read(&ReadOptions::new()).unwrap();
+        let read = decoded.read(&ReadOptions::new())?;
         assert_eq!(read.tables()[1].len(), 3);
+        Ok(())
     }
 }

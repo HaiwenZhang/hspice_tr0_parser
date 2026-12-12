@@ -3,6 +3,7 @@
 //! Arrays are handed to NumPy without copying, at the file's own precision
 //! unless `dtype="float64"` is requested. Decoding runs with the GIL released.
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{Arc, Once};
 
@@ -11,7 +12,7 @@ use hspice_core::{
     ReadOptions, StreamOptions, Table, Threads, WaveformFile,
 };
 use numpy::IntoPyArray;
-use pyo3::exceptions::{PyStopIteration, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyStopIteration, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyList, PyModule};
@@ -71,18 +72,19 @@ fn exceptions(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
         .map(|module| module.bind(py))
 }
 
-fn to_py_err(error: Error) -> PyErr {
+fn to_py_err(error: &Error) -> PyErr {
     Python::attach(|py| {
-        let class = match &error {
+        let class = match error {
             Error::Io { .. } => "HspiceIOError",
             Error::Truncated { .. } => "TruncatedError",
             Error::SignalNotFound { .. } => "SignalNotFoundError",
             Error::InvalidArgument { .. } => "InvalidArgumentError",
+            Error::Internal { .. } => "HspiceError",
             _ => "FormatError",
         };
         let message = error.to_string();
         match exceptions(py).and_then(|module| module.getattr(class)) {
-            Ok(class) => match class.call1((message.clone(),)) {
+            Ok(class) => match class.call1((message,)) {
                 Ok(instance) => PyErr::from_value(instance),
                 Err(error) => error,
             },
@@ -97,7 +99,7 @@ trait IntoPy<T> {
 
 impl<T> IntoPy<T> for hspice_core::Result<T> {
     fn py_err(self) -> PyResult<T> {
-        self.map_err(to_py_err)
+        self.map_err(|error| to_py_err(&error))
     }
 }
 
@@ -127,11 +129,11 @@ fn parse_precision(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<Precision> {
     }
 }
 
-fn parse_threads(threads: Option<usize>) -> PyResult<Threads> {
-    match threads {
-        None | Some(0) => Ok(Threads::Auto),
-        Some(count) => Ok(Threads::Fixed(count.try_into().expect("non-zero"))),
-    }
+/// `None` or 0 means automatic.
+fn parse_threads(threads: Option<usize>) -> Threads {
+    threads
+        .and_then(NonZeroUsize::new)
+        .map_or(Threads::Auto, Threads::Fixed)
 }
 
 fn parse_post_version(version: &Bound<'_, PyAny>) -> PyResult<PostVersion> {
@@ -237,7 +239,7 @@ fn column_to_numpy(py: Python<'_>, column: Column) -> Py<PyAny> {
 /// NumPy arrays of one table or chunk, by column index.
 struct Arrays {
     metadata: Arc<Metadata>,
-    arrays: Vec<Option<Py<PyAny>>>,
+    columns: Vec<Option<Py<PyAny>>>,
     rows: usize,
 }
 
@@ -247,25 +249,25 @@ impl Arrays {
             .first()
             .and_then(Option::as_ref)
             .map_or(0, Column::len);
-        let arrays = columns
+        let arrays: Vec<_> = columns
             .into_iter()
             .map(|column| column.map(|column| column_to_numpy(py, column)))
             .collect();
         Self {
             metadata,
-            arrays,
+            columns: arrays,
             rows,
         }
     }
 
     fn get(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         let id = self.metadata.resolve(name).py_err()?;
-        self.arrays
+        self.columns
             .get(id.index())
             .and_then(Option::as_ref)
             .map(|array| array.clone_ref(py))
             .ok_or_else(|| {
-                to_py_err(Error::SignalNotFound {
+                to_py_err(&Error::SignalNotFound {
                     name: format!("{name} (not selected)"),
                 })
             })
@@ -274,11 +276,11 @@ impl Arrays {
     fn contains(&self, name: &str) -> bool {
         self.metadata
             .resolve(name)
-            .is_ok_and(|id| self.arrays.get(id.index()).is_some_and(Option::is_some))
+            .is_ok_and(|id| self.columns.get(id.index()).is_some_and(Option::is_some))
     }
 
     fn keys(&self) -> Vec<String> {
-        self.arrays
+        self.columns
             .iter()
             .enumerate()
             .filter(|(_, array)| array.is_some())
@@ -288,7 +290,7 @@ impl Arrays {
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         let dict = pyo3::types::PyDict::new(py);
-        for (index, array) in self.arrays.iter().enumerate() {
+        for (index, array) in self.columns.iter().enumerate() {
             if let Some(array) = array {
                 dict.set_item(&self.metadata.columns()[index].name, array.clone_ref(py))?;
             }
@@ -330,7 +332,7 @@ impl PyTable {
     #[getter]
     fn scale(&self, py: Python<'_>) -> Option<Py<PyAny>> {
         self.arrays
-            .arrays
+            .columns
             .first()?
             .as_ref()
             .map(|array| array.clone_ref(py))
@@ -378,6 +380,13 @@ impl PyTable {
 pub struct PyWaveform {
     metadata: Arc<Metadata>,
     tables: Vec<Py<PyTable>>,
+}
+
+impl PyWaveform {
+    /// The first table, which the mapping methods read.
+    fn first_table(&self) -> Option<&Py<PyTable>> {
+        self.tables.first()
+    }
 }
 
 #[pymethods]
@@ -428,31 +437,36 @@ impl PyWaveform {
 
     /// A column of the first table.
     fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
-        self.tables[0].bind(py).get().arrays.get(py, name)
-    }
-
-    fn __contains__(&self, py: Python<'_>, name: &str) -> bool {
-        self.tables[0].bind(py).get().arrays.contains(name)
-    }
-
-    #[pyo3(signature = (name, default=None))]
-    fn get(&self, py: Python<'_>, name: &str, default: Option<Py<PyAny>>) -> Option<Py<PyAny>> {
-        self.tables[0]
+        self.first_table()
+            .ok_or_else(|| PyIndexError::new_err("the waveform has no tables"))?
             .bind(py)
             .get()
             .arrays
             .get(py, name)
-            .ok()
+    }
+
+    fn __contains__(&self, py: Python<'_>, name: &str) -> bool {
+        self.first_table()
+            .is_some_and(|table| table.bind(py).get().arrays.contains(name))
+    }
+
+    #[pyo3(signature = (name, default=None))]
+    fn get(&self, py: Python<'_>, name: &str, default: Option<Py<PyAny>>) -> Option<Py<PyAny>> {
+        self.first_table()
+            .and_then(|table| table.bind(py).get().arrays.get(py, name).ok())
             .or(default)
     }
 
     fn keys(&self, py: Python<'_>) -> Vec<String> {
-        self.tables[0].bind(py).get().arrays.keys()
+        self.first_table()
+            .map(|table| table.bind(py).get().arrays.keys())
+            .unwrap_or_default()
     }
 
     /// Rows of the first table.
     fn __len__(&self, py: Python<'_>) -> usize {
-        self.tables[0].bind(py).get().arrays.rows
+        self.first_table()
+            .map_or(0, |table| table.bind(py).get().arrays.rows)
     }
 
     fn __repr__(&self, py: Python<'_>) -> String {
@@ -528,7 +542,7 @@ impl PyChunk {
     #[getter]
     fn scale(&self, py: Python<'_>) -> Option<Py<PyAny>> {
         self.arrays
-            .arrays
+            .columns
             .first()?
             .as_ref()
             .map(|array| array.clone_ref(py))
@@ -730,7 +744,7 @@ impl PyWaveformFile {
             .next()
             .and_then(|table| table.into_columns().into_iter().nth(id.index()).flatten())
             .ok_or_else(|| {
-                to_py_err(Error::SignalNotFound {
+                to_py_err(&Error::SignalNotFound {
                     name: name.to_owned(),
                 })
             })?;
@@ -746,9 +760,12 @@ impl PyWaveformFile {
     ///     table: read only this table.
     ///     dtype: None for native precision, or 'float64'.
     ///     threads: decoding threads; None or 0 for automatic.
-    ///     strict: raise TruncatedError instead of keeping complete rows.
+    ///     strict: raise `TruncatedError` instead of keeping complete rows.
     #[pyo3(signature = (signals=None, t0=None, t1=None, rows=None, table=None, dtype=None, threads=None, strict=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the keyword arguments of the Python method"
+    )]
     fn read(
         &self,
         py: Python<'_>,
@@ -770,13 +787,16 @@ impl PyWaveformFile {
             precision: parse_precision(dtype)?,
             strict,
         };
-        let options = selection.read_options().threads(parse_threads(threads)?);
+        let options = selection.read_options().threads(parse_threads(threads));
         self.read_waveform(py, &options)
     }
 
     /// Streams the selected data in chunks of `chunk_rows` rows.
     #[pyo3(signature = (signals=None, chunk_rows=100_000, t0=None, t1=None, rows=None, table=None, dtype=None, strict=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the keyword arguments of the Python method"
+    )]
     fn stream(
         &self,
         signals: Option<Vec<String>>,
@@ -813,6 +833,10 @@ impl PyWaveformFile {
         slf
     }
 
+    #[expect(
+        clippy::unused_self,
+        reason = "the context-manager protocol passes self"
+    )]
     fn __exit__(
         &self,
         _kind: Option<&Bound<'_, PyAny>>,
@@ -846,6 +870,10 @@ impl PyWaveformFile {
 ///     io: 'auto' (default), 'mmap', or 'read'.
 #[pyfunction]
 #[pyo3(signature = (path, io="auto"))]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "pyo3 extracts path arguments as owned PathBuf"
+)]
 fn open(py: Python<'_>, path: std::path::PathBuf, io: &str) -> PyResult<PyWaveformFile> {
     let options = OpenOptions::new().io(parse_io(io)?);
     let file = py
@@ -867,7 +895,10 @@ fn from_bytes(py: Python<'_>, data: Vec<u8>) -> PyResult<PyWaveformFile> {
 /// Reads a whole file; shorthand for `open(path).read(...)`.
 #[pyfunction]
 #[pyo3(signature = (path, signals=None, t0=None, t1=None, rows=None, table=None, dtype=None, threads=None, strict=false))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the keyword arguments of the Python function"
+)]
 fn read(
     py: Python<'_>,
     path: std::path::PathBuf,
@@ -887,6 +918,10 @@ fn read(
 /// selects the format (.raw, or .trN/.acN/.swN). Streams the data.
 #[pyfunction]
 #[pyo3(signature = (input, output, post_version=None))]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "pyo3 extracts path arguments as owned PathBuf"
+)]
 fn convert(
     py: Python<'_>,
     input: std::path::PathBuf,

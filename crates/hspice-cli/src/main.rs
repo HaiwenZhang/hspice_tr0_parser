@@ -1,6 +1,7 @@
 //! `hspice-cli`: command-line access to `hspice-core`.
 
 mod commands;
+mod float;
 
 use std::num::NonZeroUsize;
 use std::process::ExitCode;
@@ -22,22 +23,22 @@ struct Cli {
 
 /// Which part of the data to read.
 #[derive(Args, Debug, Clone, Default)]
-pub struct Selection {
+pub(crate) struct Selection {
     /// Signal to read (repeat for several). Default: all.
     #[arg(long = "signal", short = 's')]
-    pub signals: Vec<String>,
+    pub(crate) signals: Vec<String>,
     /// Keep rows whose scale value is at least this.
     #[arg(long)]
-    pub t0: Option<f64>,
+    pub(crate) t0: Option<f64>,
     /// Keep rows whose scale value is at most this.
     #[arg(long)]
-    pub t1: Option<f64>,
+    pub(crate) t1: Option<f64>,
     /// Only this table (sweep point).
     #[arg(long)]
-    pub table: Option<usize>,
+    pub(crate) table: Option<usize>,
     /// Fail on truncated data instead of keeping complete rows.
     #[arg(long)]
-    pub strict: bool,
+    pub(crate) strict: bool,
 }
 
 impl Selection {
@@ -48,7 +49,7 @@ impl Selection {
         }
     }
 
-    pub fn read_options(&self) -> ReadOptions {
+    pub(crate) fn read_options(&self) -> ReadOptions {
         let mut options = ReadOptions::new().strict(self.strict);
         if !self.signals.is_empty() {
             options = options.signals(self.signals.clone());
@@ -62,7 +63,7 @@ impl Selection {
         options
     }
 
-    pub fn stream_options(&self) -> StreamOptions {
+    pub(crate) fn stream_options(&self) -> StreamOptions {
         let mut options = StreamOptions::new().strict(self.strict);
         if !self.signals.is_empty() {
             options = options.signals(self.signals.clone());
@@ -230,8 +231,8 @@ fn main() -> ExitCode {
     };
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(commands::CliError::BrokenPipe) => ExitCode::SUCCESS,
+        // A closed pipe (e.g. `| head`) is a normal way to stop reading.
+        Ok(()) | Err(commands::CliError::BrokenPipe) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE

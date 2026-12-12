@@ -54,10 +54,13 @@
 //! [`tracing`]; install a subscriber to see them.
 
 mod decode;
+mod encode;
 mod error;
 mod file;
 mod hspice;
 mod model;
+mod num;
+mod parallel;
 mod source;
 mod spice3;
 mod write;

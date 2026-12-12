@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::decode::layout::{decode_rows, push_value_row, ColumnPlan, PlanEntry, RowLayout};
 use crate::decode::machine::Sink;
+use crate::error::{Error, Result};
 use crate::model::Column;
 
 /// Rows of one table, or a contiguous slice of one table.
@@ -94,9 +95,9 @@ impl Collector {
         }
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self) -> Result<()> {
         if self.staged > 0 {
-            decode_rows(
+            let decoded = decode_rows(
                 &self.layout,
                 &self.plan.entries,
                 &self.stage,
@@ -105,7 +106,9 @@ impl Collector {
             );
             self.stage.clear();
             self.staged = 0;
+            decoded?;
         }
+        Ok(())
     }
 
     fn fresh_columns(&mut self, capacity: usize) -> Vec<Option<Column>> {
@@ -126,18 +129,23 @@ impl Collector {
     }
 
     /// Rows decoded for the current table.
-    pub(crate) fn current_len(&mut self) -> usize {
-        self.flush();
-        self.current
+    pub(crate) fn current_len(&mut self) -> Result<usize> {
+        self.flush()?;
+        Ok(self
+            .current
             .first()
             .and_then(Option::as_ref)
-            .map_or(0, Column::len)
+            .map_or(0, Column::len))
     }
 
     /// Takes the current table's rows (the first `limit` of them when given),
     /// keeping its table state.
-    pub(crate) fn take_current(&mut self, limit: Option<usize>, next_capacity: usize) -> Part {
-        self.flush();
+    pub(crate) fn take_current(
+        &mut self,
+        limit: Option<usize>,
+        next_capacity: usize,
+    ) -> Result<Part> {
+        self.flush()?;
         let len = self
             .current
             .first()
@@ -161,12 +169,12 @@ impl Collector {
                 std::mem::replace(&mut self.current, fresh)
             }
         };
-        Part {
+        Ok(Part {
             table: self.table,
             sweep: self.sweep,
             first_row,
             columns,
-        }
+        })
     }
 
     /// Gives back columns of a consumed part for reuse.
@@ -185,20 +193,21 @@ impl Collector {
         }
     }
 
-    pub(crate) fn into_parts(mut self) -> Vec<Part> {
-        self.flush();
-        self.completed.into_iter().collect()
+    pub(crate) fn into_parts(mut self) -> Result<Vec<Part>> {
+        self.flush()?;
+        Ok(self.completed.into_iter().collect())
     }
 }
 
 impl Sink for Collector {
-    fn begin_table(&mut self, table: usize, sweep: Option<f64>) {
+    fn begin_table(&mut self, table: usize, sweep: Option<f64>) -> Result<()> {
         self.table = table;
         self.sweep = sweep;
         self.first_row = None;
+        Ok(())
     }
 
-    fn rows(&mut self, data: &[u8], n: usize, first_row: u64) {
+    fn rows(&mut self, data: &[u8], n: usize, first_row: u64) -> Result<()> {
         let row_bytes = self.layout.row_bytes;
         if self.first_row.is_none() {
             self.first_row = Some(first_row);
@@ -211,27 +220,28 @@ impl Sink for Collector {
                     block,
                     block.len() / row_bytes,
                     &mut self.current,
-                );
+                )?;
             }
-            return;
+            return Ok(());
         }
         self.stage.extend_from_slice(&data[..n * row_bytes]);
         self.staged += n;
         if self.staged >= self.block_rows {
-            self.flush();
+            self.flush()?;
         }
+        Ok(())
     }
 
-    fn value_row(&mut self, row: &[f64], index: u64) {
-        self.flush();
+    fn value_row(&mut self, row: &[f64], index: u64) -> Result<()> {
+        self.flush()?;
         if self.first_row.is_none() {
             self.first_row = Some(index);
         }
-        push_value_row(&self.plan.entries, row, &mut self.current);
+        push_value_row(&self.plan.entries, row, &mut self.current)
     }
 
-    fn end_table(&mut self, last: bool) {
-        self.flush();
+    fn end_table(&mut self, last: bool) -> Result<()> {
+        self.flush()?;
         let next_capacity = if last { 0 } else { self.capacity };
         let first_row = self.first_row.take().unwrap_or(0);
         let columns = self.fresh_columns(next_capacity);
@@ -242,6 +252,7 @@ impl Sink for Collector {
             first_row,
             columns,
         });
+        Ok(())
     }
 }
 
@@ -257,7 +268,7 @@ enum Message {
 
 struct Worker {
     sender: SyncSender<Message>,
-    handle: JoinHandle<Vec<Part>>,
+    handle: JoinHandle<Result<Vec<Part>>>,
 }
 
 /// Collector that decodes column groups on worker threads.
@@ -279,12 +290,17 @@ pub(crate) struct ParallelCollector {
 const POOL: usize = 4;
 
 impl ParallelCollector {
+    /// Starts one decode thread per column group.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when a thread cannot be spawned.
     pub(crate) fn new(
         layout: &Arc<RowLayout>,
         plan: &Arc<ColumnPlan>,
         threads: usize,
         capacity: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         let groups = split_plan(&plan.entries, threads);
         let (done_sender, done) = mpsc::channel();
         let workers = groups
@@ -297,26 +313,13 @@ impl ParallelCollector {
                 let handle = std::thread::Builder::new()
                     .name("hspice-decode".into())
                     .spawn(move || {
-                        let mut collector = Collector::new(layout, plan, capacity);
-                        for message in receiver {
-                            match message {
-                                Message::Begin(table, sweep) => collector.begin_table(table, sweep),
-                                Message::Rows(block, n, first) => {
-                                    collector.rows(&block, n, first);
-                                    drop(block);
-                                    let _ = done_sender.send(());
-                                }
-                                Message::End(last) => collector.end_table(last),
-                            }
-                        }
-                        collector.into_parts()
-                    })
-                    .expect("failed to spawn decode thread");
-                Worker { sender, handle }
+                        decode_worker(&receiver, &done_sender, layout, plan, capacity)
+                    })?;
+                Ok(Worker { sender, handle })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let block_rows = block_rows(layout.row_bytes) * 8;
-        Self {
+        Ok(Self {
             workers,
             row_bytes: layout.row_bytes,
             block_rows,
@@ -325,12 +328,12 @@ impl ParallelCollector {
             stage_first_row: 0,
             pool: Vec::new(),
             done,
-        }
+        })
     }
 
     fn broadcast(&self, make: impl Fn() -> Message) {
         for worker in &self.workers {
-            // A worker only stops early by panicking, which `finish` reports.
+            // A worker stops early only after an error, which `finish` reports.
             let _ = worker.sender.send(make());
         }
     }
@@ -368,15 +371,19 @@ impl ParallelCollector {
     }
 
     /// Waits for the workers and merges their columns per table.
-    pub(crate) fn finish(mut self) -> Vec<Part> {
+    ///
+    /// # Errors
+    ///
+    /// The first error a worker reported, or [`Error::Internal`] when a
+    /// worker thread panicked.
+    pub(crate) fn finish(mut self) -> Result<Vec<Part>> {
         self.flush();
         let mut merged: Vec<Part> = Vec::new();
         for (index, worker) in self.workers.into_iter().enumerate() {
             drop(worker.sender);
-            let parts = match worker.handle.join() {
-                Ok(parts) => parts,
-                Err(panic) => std::panic::resume_unwind(panic),
-            };
+            let parts = worker.handle.join().map_err(|_| Error::Internal {
+                detail: "a decode thread panicked",
+            })??;
             if index == 0 {
                 merged = parts;
                 continue;
@@ -389,17 +396,44 @@ impl ParallelCollector {
                 }
             }
         }
-        merged
+        Ok(merged)
     }
 }
 
+/// Body of a decode thread: decodes its column group from every broadcast
+/// block until the channel closes or decoding fails.
+fn decode_worker(
+    receiver: &Receiver<Message>,
+    done: &mpsc::Sender<()>,
+    layout: Arc<RowLayout>,
+    plan: Arc<ColumnPlan>,
+    capacity: usize,
+) -> Result<Vec<Part>> {
+    let mut collector = Collector::new(layout, plan, capacity);
+    for message in receiver {
+        match message {
+            Message::Begin(table, sweep) => collector.begin_table(table, sweep)?,
+            Message::Rows(block, n, first) => {
+                let decoded = collector.rows(&block, n, first);
+                drop(block);
+                // The receiving side only waits for free buffers; it may be gone.
+                let _ = done.send(());
+                decoded?;
+            }
+            Message::End(last) => collector.end_table(last)?,
+        }
+    }
+    collector.into_parts()
+}
+
 impl Sink for ParallelCollector {
-    fn begin_table(&mut self, table: usize, sweep: Option<f64>) {
+    fn begin_table(&mut self, table: usize, sweep: Option<f64>) -> Result<()> {
         self.flush();
         self.broadcast(|| Message::Begin(table, sweep));
+        Ok(())
     }
 
-    fn rows(&mut self, data: &[u8], n: usize, first_row: u64) {
+    fn rows(&mut self, data: &[u8], n: usize, first_row: u64) -> Result<()> {
         if self.staged == 0 {
             self.stage_first_row = first_row;
         } else if self.stage_first_row + self.staged as u64 != first_row {
@@ -412,15 +446,19 @@ impl Sink for ParallelCollector {
         if self.staged >= self.block_rows {
             self.flush();
         }
+        Ok(())
     }
 
-    fn value_row(&mut self, _row: &[f64], _index: u64) {
-        unreachable!("value input is collected on one thread");
+    fn value_row(&mut self, _row: &[f64], _index: u64) -> Result<()> {
+        Err(Error::Internal {
+            detail: "decoded values are collected on one thread",
+        })
     }
 
-    fn end_table(&mut self, last: bool) {
+    fn end_table(&mut self, last: bool) -> Result<()> {
         self.flush();
         self.broadcast(|| Message::End(last));
+        Ok(())
     }
 }
 
@@ -433,16 +471,18 @@ fn split_plan(entries: &[PlanEntry], threads: usize) -> Vec<Vec<PlanEntry>> {
     };
     let total: usize = entries.iter().map(weight).sum();
     let target = total.div_ceil(threads);
-    let mut groups: Vec<Vec<PlanEntry>> = vec![Vec::new()];
+    let mut groups: Vec<Vec<PlanEntry>> = Vec::new();
+    let mut current = Vec::new();
     let mut size = 0;
     for entry in entries {
-        if size >= target && groups.len() < threads {
-            groups.push(Vec::new());
+        if size >= target && groups.len() + 1 < threads {
+            groups.push(std::mem::take(&mut current));
             size = 0;
         }
         size += weight(entry);
-        groups.last_mut().expect("non-empty").push(*entry);
+        current.push(*entry);
     }
+    groups.push(current);
     groups
 }
 
@@ -454,19 +494,25 @@ mod tests {
     use crate::hspice::records::Endian;
     use crate::model::PostVersion;
 
-    fn data(rows: usize, columns: usize) -> Vec<u8> {
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// `rows` rows of `columns` values; row `r`, column `c` holds `100r + c`
+    /// (exact in f32 while it stays below 2^24).
+    fn data(rows: usize, columns: u8) -> Vec<u8> {
         let mut bytes = Vec::new();
-        for row in 0..rows {
+        let mut row_base = 0.0_f32;
+        for _ in 0..rows {
             for column in 0..columns {
-                bytes.extend_from_slice(&((row * 100 + column) as f32).to_le_bytes());
+                bytes.extend_from_slice(&(row_base + f32::from(column)).to_le_bytes());
             }
+            row_base += 100.0;
         }
         bytes.extend_from_slice(&1e30_f32.to_le_bytes());
         bytes
     }
 
     #[test]
-    fn parallel_and_sequential_collectors_agree() {
+    fn parallel_and_sequential_collectors_agree() -> TestResult {
         let layout = Arc::new(RowLayout::hspice(
             PostVersion::V9601,
             7,
@@ -480,24 +526,25 @@ mod tests {
         let mut sequential = Collector::new(Arc::clone(&layout), Arc::clone(&plan), 0);
         let mut machine = Machine::new(Arc::clone(&layout), 1, None, Filter::default());
         for record in bytes.chunks(8192) {
-            machine.push(record, &mut sequential);
+            machine.push(record, &mut sequential)?;
         }
-        let expected = sequential.into_parts();
+        let expected = sequential.into_parts()?;
 
-        let mut parallel = ParallelCollector::new(&layout, &plan, 3, 0);
+        let mut parallel = ParallelCollector::new(&layout, &plan, 3, 0)?;
         let mut machine = Machine::new(Arc::clone(&layout), 1, None, Filter::default());
         for record in bytes.chunks(8192) {
-            machine.push(record, &mut parallel);
+            machine.push(record, &mut parallel)?;
         }
-        let actual = parallel.finish();
+        let actual = parallel.finish()?;
 
         assert_eq!(expected.len(), 1);
         assert_eq!(expected[0].columns, actual[0].columns);
         assert_eq!(actual[0].len(), 50_000);
+        Ok(())
     }
 
     #[test]
-    fn take_current_splits_exactly() {
+    fn take_current_splits_exactly() -> TestResult {
         let layout = Arc::new(RowLayout::hspice(
             PostVersion::V9601,
             2,
@@ -508,12 +555,13 @@ mod tests {
         let plan = Arc::new(ColumnPlan::new(&layout, None, Precision::Native));
         let mut collector = Collector::new(Arc::clone(&layout), plan, 4);
         let bytes = data(10, 2);
-        collector.begin_table(0, None);
-        collector.rows(&bytes, 10, 0);
-        let part = collector.take_current(Some(4), 4);
+        collector.begin_table(0, None)?;
+        collector.rows(&bytes, 10, 0)?;
+        let part = collector.take_current(Some(4), 4)?;
         assert_eq!(part.len(), 4);
         assert_eq!(part.first_row, 0);
-        assert_eq!(collector.current_len(), 6);
-        assert_eq!(collector.take_current(None, 4).first_row, 4);
+        assert_eq!(collector.current_len()?, 6);
+        assert_eq!(collector.take_current(None, 4)?.first_row, 4);
+        Ok(())
     }
 }

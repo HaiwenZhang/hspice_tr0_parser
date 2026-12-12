@@ -14,6 +14,10 @@ path = "src/main.rs"
 hspice-core.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+ryu.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true

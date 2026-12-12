@@ -7,8 +7,10 @@
 //! logical order as binary data. Fortran drops the `E` when an exponent needs
 //! three digits (`0.1000000-100`); such fields are accepted too.
 
+use crate::decode::text::{first_line, parse_batch, Parsed};
 use crate::error::{Error, Result};
 use crate::hspice::header::{find, HEADER_END_MARKER};
+use crate::num::parse_e13;
 
 /// Returns whether `data` starts like an HSPICE ASCII post file.
 pub(crate) fn looks_like_ascii(data: &[u8]) -> bool {
@@ -88,65 +90,72 @@ fn rebuild_loose_header(lines: &[&[u8]]) -> Vec<u8> {
 pub(crate) struct AsciiValues {
     pos: usize,
     width: Option<usize>,
+    threads: usize,
 }
 
 impl AsciiValues {
-    pub(crate) const fn new(start: usize) -> Self {
+    /// Decodes from byte `start` with up to `threads` threads.
+    pub(crate) const fn new(start: usize, threads: usize) -> Self {
         Self {
             pos: start,
             width: None,
+            threads,
         }
     }
 
-    /// Decodes the next non-empty line into `out`; returns `false` at the end.
-    pub(crate) fn next_line(&mut self, data: &[u8], out: &mut Vec<f64>) -> Result<bool> {
-        loop {
-            let Some(rest) = data.get(self.pos..).filter(|rest| !rest.is_empty()) else {
+    /// Parses the next batch of lines into `parts`, in order (see
+    /// [`parse_batch`]). Returns `false` at the end of the data.
+    ///
+    /// # Errors
+    ///
+    /// Only when the field width cannot be found in the first line; errors
+    /// in the values are reported in [`Parsed::error`].
+    pub(crate) fn next_batch(&mut self, data: &[u8], parts: &mut Vec<Parsed>) -> Result<bool> {
+        let start = self.pos.min(data.len());
+        let width = if let Some(width) = self.width {
+            width
+        } else {
+            let Some((line, at)) = first_line(data, start..data.len()) else {
                 self.pos = data.len();
                 return Ok(false);
             };
-            let line_start = self.pos;
-            let line_end = rest
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .unwrap_or(rest.len());
-            self.pos += (line_end + 1).min(rest.len());
-
-            let line = trim_line(&rest[..line_end]);
-            if line.is_empty() {
-                continue;
-            }
-            let width = match self.width {
-                Some(width) => width,
-                None => {
-                    let width = detect_field_width(line, line_start)?;
-                    self.width = Some(width);
-                    width
-                }
-            };
-            if !line.len().is_multiple_of(width) {
-                return Err(Error::corrupt(
-                    line_start as u64,
-                    format!(
-                        "ASCII line has {} characters, not a multiple of the {width}-character field width",
-                        line.len()
-                    ),
-                ));
-            }
-            for (index, field) in line.chunks(width).enumerate() {
-                out.push(parse_field(field, line_start + index * width)?);
-            }
-            return Ok(true);
+            let width = detect_field_width(line, at)?;
+            self.width = Some(width);
+            width
+        };
+        if start >= data.len() {
+            return Ok(false);
         }
+        self.pos = parse_batch(
+            data,
+            start..data.len(),
+            self.threads,
+            parts,
+            |line, at, out| parse_line(line, at, width, out),
+        );
+        Ok(true)
     }
 }
 
-fn trim_line(line: &[u8]) -> &[u8] {
-    let end = line
-        .iter()
-        .rposition(|&byte| !matches!(byte, b'\r' | b' ' | b'\t' | b'\0'))
-        .map_or(0, |last| last + 1);
-    &line[..end]
+/// Appends the values of one line of `width`-character fields.
+fn parse_line(line: &[u8], start: usize, width: usize, out: &mut Vec<f64>) -> Result<()> {
+    if width == 0 || !line.len().is_multiple_of(width) {
+        return Err(Error::corrupt(
+            start as u64,
+            format!(
+                "ASCII line has {} characters, not a multiple of the {width}-character field width",
+                line.len()
+            ),
+        ));
+    }
+    for (index, field) in line.chunks(width).enumerate() {
+        let value = match parse_e13(field) {
+            Some(value) => value,
+            None => parse_field(field, start + index * width)?,
+        };
+        out.push(value);
+    }
+    Ok(())
 }
 
 /// Field width is the mantissa (sign, digits, and point) plus the exponent:
@@ -205,6 +214,8 @@ fn parse_field(field: &[u8], offset: usize) -> Result<f64> {
 mod tests {
     use super::*;
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     #[test]
     fn detects_ascii_versions() {
         assert!(looks_like_ascii(b"000600000001000000002001two-dim"));
@@ -214,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn splits_wrapped_header() {
+    fn splits_wrapped_header() -> TestResult {
         let line = |text: &str| format!("{text:<80}\r\n");
         let text = format!(
             "{}{}{}{}0.1000000E+01\r\n",
@@ -223,59 +234,99 @@ mod tests {
             line("copyright"),
             "   1 1 TIME v(a $&%#   \r\n"
         );
-        let (header, start) = split_header(text.as_bytes()).unwrap();
+        let (header, start) = split_header(text.as_bytes())?;
         assert_eq!(header.len(), 240 + "   1 1 TIME v(a ".len());
         assert_eq!(&header[..29], b"000500000000000000002001title");
         assert_eq!(&text.as_bytes()[start..], b"0.1000000E+01\r\n");
+        Ok(())
     }
 
     #[test]
-    fn rebuilds_unwrapped_header_into_fixed_layout() {
+    fn rebuilds_unwrapped_header_into_fixed_layout() -> TestResult {
         let text =
             b"   3   0   0   09601\n* title\n11/19/2026 11:36:00\n 1 1 1\nTIME v(a) v(b) $&%#\n";
-        let (header, _) = split_header(text).unwrap();
+        let (header, _) = split_header(text)?;
         assert_eq!(&header[..20], b"   3   0   0   09601");
         assert_eq!(&header[24..31], b"* title");
         assert_eq!(&header[88..107], b"11/19/2026 11:36:00");
         assert_eq!(&header[256..], b"  1 1 1 TIME v(a) v(b) ");
+        Ok(())
     }
 
     #[test]
-    fn decodes_concatenated_fixed_width_fields() {
+    fn decodes_concatenated_fixed_width_fields() -> TestResult {
         let data = b"0.0000000E+00-.5000000E-03\r\n\r\n0.1000000E+31\r\n";
-        let mut values = AsciiValues::new(0);
-        let mut out = Vec::new();
-
-        assert!(values.next_line(data, &mut out).unwrap());
-        assert!(values.next_line(data, &mut out).unwrap());
-        assert!(!values.next_line(data, &mut out).unwrap());
-        assert_eq!(out, [0.0, -0.0005, 1e30]);
+        assert_eq!(values(data, 1)?, [0.0, -0.0005, 1e30]);
+        Ok(())
     }
 
     #[test]
-    fn decodes_9601_field_width() {
-        let mut out = Vec::new();
-        AsciiValues::new(0)
-            .next_line(b"0.12345E+01-.50000E-03", &mut out)
-            .unwrap();
-        assert_eq!(out, [1.2345, -0.0005]);
+    fn decodes_9601_field_width() -> TestResult {
+        assert_eq!(values(b"0.12345E+01-.50000E-03", 1)?, [1.2345, -0.0005]);
+        Ok(())
     }
 
     #[test]
-    fn decodes_three_digit_exponents_without_e() {
-        let mut out = Vec::new();
-        AsciiValues::new(0)
-            .next_line(b"0.1000000-1000.2500000E+01-.5000000+101", &mut out)
-            .unwrap();
-        assert_eq!(out, [1e-101, 2.5, -0.5e101]);
+    fn decodes_three_digit_exponents_without_e() -> TestResult {
+        assert_eq!(
+            values(b"0.1000000-1000.2500000E+01-.5000000+101", 1)?,
+            [1e-101, 2.5, -0.5e101]
+        );
+        Ok(())
     }
 
     #[test]
-    fn rejects_misaligned_lines() {
-        let mut out = Vec::new();
-        let error = AsciiValues::new(0)
-            .next_line(b"0.1000000E+011.0", &mut out)
-            .unwrap_err();
+    fn rejects_misaligned_lines() -> TestResult {
+        let error = values(b"0.1000000E+011.0", 1)
+            .err()
+            .ok_or("expected an error")?;
         assert!(error.to_string().contains("field width"));
+        Ok(())
+    }
+
+    /// Every value of `data`, parsed in batches with `threads` threads;
+    /// the first parse error, if any.
+    fn values(data: &[u8], threads: usize) -> Result<Vec<f64>> {
+        let mut decoder = AsciiValues::new(0, threads);
+        let mut parts = Vec::new();
+        let mut out = Vec::new();
+        while decoder.next_batch(data, &mut parts)? {
+            for part in &mut parts {
+                out.append(&mut part.values);
+                if let Some(error) = part.error.take() {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn parallel_batches_keep_value_order() -> TestResult {
+        use std::fmt::Write as _;
+
+        let mut text = String::new();
+        for row in 0..60_000_u32 {
+            for column in 0..6 {
+                write!(text, "0.{:07}E+01", row * 6 + column)?;
+            }
+            text.push_str("\r\n");
+        }
+        let expected = values(text.as_bytes(), 1)?;
+        assert_eq!(expected.len(), 360_000);
+        assert_eq!(values(text.as_bytes(), 7)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn errors_surface_after_the_values_before_them() {
+        let mut text = "0.1000000E+01".repeat(6) + "\n";
+        text.push_str("0.1000000E+0x\n");
+        let mut decoder = AsciiValues::new(0, 2);
+        let mut parts = Vec::new();
+        assert!(decoder.next_batch(text.as_bytes(), &mut parts).is_ok());
+        let values: usize = parts.iter().map(|part| part.values.len()).sum();
+        assert_eq!(values, 6);
+        assert!(parts.iter().any(|part| part.error.is_some()));
     }
 }

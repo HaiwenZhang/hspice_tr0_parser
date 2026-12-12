@@ -274,6 +274,7 @@ version = "2.0.0"
 dependencies = [
  "clap",
  "hspice-core",
+ "ryu",
  "serde_json",
  "thiserror",
  "tracing",

@@ -3,6 +3,7 @@
 use tracing::warn;
 
 use crate::error::{Error, Result};
+use crate::num::clamp_to_usize;
 use crate::source::{HasSource, SeqReader};
 
 /// Byte order of a binary file.
@@ -27,10 +28,21 @@ pub(crate) struct RecordHeader {
     pub payload: usize,
     pub count: i32,
     pub trailer: i32,
+    /// Byte order the header was written in.
+    pub endian: Endian,
 }
 
-fn word(bytes: &[u8], at: usize) -> [u8; 4] {
-    bytes[at..at + 4].try_into().expect("4 bytes")
+impl RecordHeader {
+    /// Reads the trailer from `body`, the bytes that follow the 16-byte
+    /// header; `None` when `body` is too short to hold it.
+    pub(crate) fn trailer_in(&self, body: &[u8]) -> Option<i32> {
+        word(body, self.payload).map(|bytes| self.endian.read_i32(bytes))
+    }
+}
+
+/// The four bytes at `at`, if `bytes` holds them.
+fn word(bytes: &[u8], at: usize) -> Option<[u8; 4]> {
+    bytes.get(at..)?.first_chunk::<4>().copied()
 }
 
 /// Parses a record header. The first header fixes the byte order; later
@@ -40,11 +52,17 @@ pub(crate) fn parse_record_header(
     endian: &mut Option<Endian>,
     item_size: usize,
 ) -> std::result::Result<RecordHeader, String> {
-    let detected = if i32::from_le_bytes(word(bytes, 0)) == 4
-        && i32::from_le_bytes(word(bytes, 8)) == 4
-    {
+    let (Some(first), Some(count), Some(third), Some(trailer)) = (
+        word(bytes, 0),
+        word(bytes, 4),
+        word(bytes, 8),
+        word(bytes, 12),
+    ) else {
+        return Err("record header is shorter than 16 bytes".into());
+    };
+    let detected = if i32::from_le_bytes(first) == 4 && i32::from_le_bytes(third) == 4 {
         Endian::Little
-    } else if i32::from_be_bytes(word(bytes, 0)) == 4 && i32::from_be_bytes(word(bytes, 8)) == 4 {
+    } else if i32::from_be_bytes(first) == 4 && i32::from_be_bytes(third) == 4 {
         Endian::Big
     } else {
         return Err("corrupted record header".into());
@@ -56,8 +74,8 @@ pub(crate) fn parse_record_header(
         Some(_) => {}
         None => *endian = Some(detected),
     }
-    let count = detected.read_i32(word(bytes, 4));
-    let trailer = detected.read_i32(word(bytes, 12));
+    let count = detected.read_i32(count);
+    let trailer = detected.read_i32(trailer);
     let payload =
         usize::try_from(trailer).map_err(|_| format!("negative record size {trailer}"))?;
     if payload % item_size != 0 {
@@ -69,6 +87,7 @@ pub(crate) fn parse_record_header(
         payload,
         count,
         trailer,
+        endian: detected,
     })
 }
 
@@ -134,12 +153,9 @@ impl<S: HasSource> RecordScanner<S> {
             return Ok(Next::End);
         }
         let remaining = end - self.pos;
-        let head = self.reader.fill(self.pos, 20.min(remaining as usize))?;
-        if remaining < 20
-            && head[..remaining as usize]
-                .iter()
-                .all(|&byte| is_padding(byte))
-        {
+        let wanted = clamp_to_usize(remaining, 20);
+        let head = self.reader.fill(self.pos, wanted)?;
+        if remaining < 20 && head.iter().take(wanted).all(|&byte| is_padding(byte)) {
             return Ok(Next::End);
         }
         if remaining < 16 {
@@ -152,10 +168,9 @@ impl<S: HasSource> RecordScanner<S> {
             return Ok(Next::Truncated);
         }
         let bytes = self.reader.fill(self.pos, total)?;
-        let trailer = self
-            .endian
-            .expect("locked")
-            .read_i32(word(bytes, 16 + header.payload));
+        let trailer = header
+            .trailer_in(&bytes[16..])
+            .ok_or_else(|| Error::corrupt(self.pos, "record ends before its trailer"))?;
         if trailer != header.trailer {
             return Err(Error::corrupt(
                 self.pos,
@@ -179,7 +194,11 @@ impl<S: HasSource> RecordScanner<S> {
     /// Payload of the record returned by the last [`next`](Self::next),
     /// starting `skip` bytes in.
     pub(crate) fn payload(&mut self, skip: usize) -> Result<&[u8]> {
-        let (offset, len) = self.current.expect("payload follows a record");
+        let Some((offset, len)) = self.current else {
+            return Err(Error::Internal {
+                detail: "record payload requested before a record was read",
+            });
+        };
         let skip = skip.min(len);
         let bytes = self.reader.fill(offset + skip as u64, len - skip)?;
         Ok(&bytes[..len - skip])

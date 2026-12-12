@@ -2,8 +2,9 @@
 
 use num_complex::{Complex32, Complex64};
 
+use crate::error::{Error, Result};
 use crate::hspice::records::Endian;
-use crate::model::{Column, DType, PostVersion, SignalId};
+use crate::model::{Column, ColumnMut, DType, PostVersion, SignalId};
 
 /// Width of an encoded scalar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,13 +145,15 @@ impl RowLayout {
     }
 }
 
+/// Reads the value of type `prim` at the start of `bytes`. Callers check
+/// that `bytes` holds at least `prim.size()` bytes.
 #[inline]
 pub(crate) fn read_prim(endian: Endian, prim: Prim, bytes: &[u8]) -> f64 {
     match (prim, endian) {
-        (Prim::F32, Endian::Little) => f64::from(Le::f32(bytes)),
-        (Prim::F32, Endian::Big) => f64::from(Be::f32(bytes)),
-        (Prim::F64, Endian::Little) => Le::f64(bytes),
-        (Prim::F64, Endian::Big) => Be::f64(bytes),
+        (Prim::F32, Endian::Little) => f64::from(Le::f32(field(bytes, 0))),
+        (Prim::F32, Endian::Big) => f64::from(Be::f32(field(bytes, 0))),
+        (Prim::F64, Endian::Little) => Le::f64(field(bytes, 0)),
+        (Prim::F64, Endian::Big) => Be::f64(field(bytes, 0)),
     }
 }
 
@@ -243,126 +246,285 @@ fn output_dtype(field: Field, precision: Precision, is_scale: bool) -> DType {
 // Kernels
 // ============================================================================
 
+/// Byte order of encoded values.
 pub(crate) trait Order {
-    fn f32(bytes: &[u8]) -> f32;
-    fn f64(bytes: &[u8]) -> f64;
+    fn f32(bytes: [u8; 4]) -> f32;
+    fn f64(bytes: [u8; 8]) -> f64;
 }
 
 pub(crate) struct Le;
 pub(crate) struct Be;
 
 impl Order for Le {
-    #[inline(always)]
-    fn f32(bytes: &[u8]) -> f32 {
-        f32::from_le_bytes(bytes[..4].try_into().expect("4 bytes"))
+    #[inline]
+    fn f32(bytes: [u8; 4]) -> f32 {
+        f32::from_le_bytes(bytes)
     }
-    #[inline(always)]
-    fn f64(bytes: &[u8]) -> f64 {
-        f64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"))
+    #[inline]
+    fn f64(bytes: [u8; 8]) -> f64 {
+        f64::from_le_bytes(bytes)
     }
 }
 
 impl Order for Be {
-    #[inline(always)]
-    fn f32(bytes: &[u8]) -> f32 {
-        f32::from_be_bytes(bytes[..4].try_into().expect("4 bytes"))
+    #[inline]
+    fn f32(bytes: [u8; 4]) -> f32 {
+        f32::from_be_bytes(bytes)
     }
-    #[inline(always)]
-    fn f64(bytes: &[u8]) -> f64 {
-        f64::from_be_bytes(bytes[..8].try_into().expect("8 bytes"))
+    #[inline]
+    fn f64(bytes: [u8; 8]) -> f64 {
+        f64::from_be_bytes(bytes)
     }
 }
 
-/// Decodes one column of `n` complete rows, appending to `out`. Iterating
-/// a whole block per column keeps the destination in registers and lets the
-/// compiler unroll the loop, instead of touching every column per row.
+/// The `N` bytes at `offset` in `row`.
+///
+/// Field offsets come from the row layout, which places every field inside
+/// the row, so the zero fallback is never taken; it replaces the panic branch
+/// a slice-to-array conversion would otherwise carry, at the same cost.
 #[inline]
-fn decode_column<O: Order>(rows: &[u8], row_bytes: usize, entry: &PlanEntry, out: &mut Column) {
+fn field<const N: usize>(row: &[u8], offset: usize) -> [u8; N] {
+    row.get(offset..)
+        .and_then(<[u8]>::first_chunk::<N>)
+        .copied()
+        .unwrap_or([0; N])
+}
+
+/// Where one decoded column goes: appended to a [`Column`], or written over
+/// a [`ColumnMut`] that holds exactly one value per row.
+pub(crate) trait Dest {
+    fn dtype(&self) -> DType;
+    fn put_f32(self, values: impl ExactSizeIterator<Item = f32>) -> Result<()>;
+    fn put_f64(self, values: impl ExactSizeIterator<Item = f64>) -> Result<()>;
+    fn put_c32(self, values: impl ExactSizeIterator<Item = Complex32>) -> Result<()>;
+    fn put_c64(self, values: impl ExactSizeIterator<Item = Complex64>) -> Result<()>;
+}
+
+const WRONG_TYPE: Error = Error::Internal {
+    detail: "column type does not match its field",
+};
+
+impl Dest for &mut Column {
+    fn dtype(&self) -> DType {
+        Column::dtype(self)
+    }
+    #[inline]
+    fn put_f32(self, values: impl ExactSizeIterator<Item = f32>) -> Result<()> {
+        let Column::F32(out) = self else {
+            return Err(WRONG_TYPE);
+        };
+        out.extend(values);
+        Ok(())
+    }
+    #[inline]
+    fn put_f64(self, values: impl ExactSizeIterator<Item = f64>) -> Result<()> {
+        let Column::F64(out) = self else {
+            return Err(WRONG_TYPE);
+        };
+        out.extend(values);
+        Ok(())
+    }
+    #[inline]
+    fn put_c32(self, values: impl ExactSizeIterator<Item = Complex32>) -> Result<()> {
+        let Column::C32(out) = self else {
+            return Err(WRONG_TYPE);
+        };
+        out.extend(values);
+        Ok(())
+    }
+    #[inline]
+    fn put_c64(self, values: impl ExactSizeIterator<Item = Complex64>) -> Result<()> {
+        let Column::C64(out) = self else {
+            return Err(WRONG_TYPE);
+        };
+        out.extend(values);
+        Ok(())
+    }
+}
+
+/// Overwrites `out` with `values`, which must have the same length.
+#[inline]
+fn overwrite<T>(out: &mut [T], values: impl ExactSizeIterator<Item = T>) -> Result<()> {
+    if values.len() != out.len() {
+        return Err(Error::Internal {
+            detail: "output length does not match the rows decoded",
+        });
+    }
+    for (slot, value) in out.iter_mut().zip(values) {
+        *slot = value;
+    }
+    Ok(())
+}
+
+impl Dest for ColumnMut<'_> {
+    fn dtype(&self) -> DType {
+        match self {
+            Self::F32(_) => DType::F32,
+            Self::F64(_) => DType::F64,
+            Self::C32(_) => DType::C32,
+            Self::C64(_) => DType::C64,
+        }
+    }
+    #[inline]
+    fn put_f32(self, values: impl ExactSizeIterator<Item = f32>) -> Result<()> {
+        let Self::F32(out) = self else {
+            return Err(WRONG_TYPE);
+        };
+        overwrite(out, values)
+    }
+    #[inline]
+    fn put_f64(self, values: impl ExactSizeIterator<Item = f64>) -> Result<()> {
+        let Self::F64(out) = self else {
+            return Err(WRONG_TYPE);
+        };
+        overwrite(out, values)
+    }
+    #[inline]
+    fn put_c32(self, values: impl ExactSizeIterator<Item = Complex32>) -> Result<()> {
+        let Self::C32(out) = self else {
+            return Err(WRONG_TYPE);
+        };
+        overwrite(out, values)
+    }
+    #[inline]
+    fn put_c64(self, values: impl ExactSizeIterator<Item = Complex64>) -> Result<()> {
+        let Self::C64(out) = self else {
+            return Err(WRONG_TYPE);
+        };
+        overwrite(out, values)
+    }
+}
+
+/// Decodes one column of whole rows into `out`. Iterating a whole block per
+/// column keeps the destination in registers and lets the compiler unroll
+/// the loop, instead of touching every column per row.
+///
+/// # Errors
+///
+/// [`Error::Internal`] when the output does not fit the field and rows,
+/// which [`ColumnPlan`] and the callers rule out.
+#[inline]
+fn decode_into<O: Order>(
+    rows: &[u8],
+    row_bytes: usize,
+    entry: &PlanEntry,
+    out: impl Dest,
+) -> Result<()> {
     let off = entry.field.offset;
     let rows = rows.chunks_exact(row_bytes);
-    match (entry.field.prim, entry.field.complex, out) {
-        (Prim::F32, false, Column::F32(values)) => {
-            values.extend(rows.map(|row| O::f32(&row[off..])));
+    match (entry.field.prim, entry.field.complex, out.dtype()) {
+        (Prim::F32, false, DType::F64) => {
+            out.put_f64(rows.map(|row| f64::from(O::f32(field(row, off)))))
         }
-        (Prim::F32, false, Column::F64(values)) => {
-            values.extend(rows.map(|row| f64::from(O::f32(&row[off..]))));
-        }
-        (Prim::F64, _, Column::F64(values)) => {
-            // Complex scale values (SPICE3) keep their real part.
-            values.extend(rows.map(|row| O::f64(&row[off..])));
-        }
-        (Prim::F32, _, Column::F32(values)) => {
-            values.extend(rows.map(|row| O::f32(&row[off..])));
-        }
-        (Prim::F32, true, Column::C32(values)) => {
-            values.extend(
-                rows.map(|row| Complex32::new(O::f32(&row[off..]), O::f32(&row[off + 4..]))),
-            );
-        }
-        (Prim::F32, true, Column::C64(values)) => {
-            values.extend(rows.map(|row| {
-                Complex64::new(
-                    f64::from(O::f32(&row[off..])),
-                    f64::from(O::f32(&row[off + 4..])),
-                )
-            }));
-        }
-        (Prim::F64, true, Column::C64(values)) => {
-            values.extend(
-                rows.map(|row| Complex64::new(O::f64(&row[off..]), O::f64(&row[off + 8..]))),
-            );
-        }
-        (prim, complex, out) => unreachable!(
-            "no kernel for {prim:?} complex={complex} into {:?}",
-            out.dtype()
+        // Complex scale values (SPICE3) keep their real part.
+        (Prim::F64, _, DType::F64) => out.put_f64(rows.map(|row| O::f64(field(row, off)))),
+        (Prim::F32, _, DType::F32) => out.put_f32(rows.map(|row| O::f32(field(row, off)))),
+        (Prim::F32, true, DType::C32) => out.put_c32(
+            rows.map(|row| Complex32::new(O::f32(field(row, off)), O::f32(field(row, off + 4)))),
         ),
+        (Prim::F32, true, DType::C64) => out.put_c64(rows.map(|row| {
+            Complex64::new(
+                f64::from(O::f32(field(row, off))),
+                f64::from(O::f32(field(row, off + 4))),
+            )
+        })),
+        (Prim::F64, true, DType::C64) => out.put_c64(
+            rows.map(|row| Complex64::new(O::f64(field(row, off)), O::f64(field(row, off + 8)))),
+        ),
+        _ => Err(WRONG_TYPE),
     }
 }
 
-/// Decodes every planned column of `n` complete rows.
+/// Decodes `rows` (whole rows) for `entry` into `out`, in the layout's byte
+/// order.
+///
+/// # Errors
+///
+/// See [`decode_into`].
+pub(crate) fn decode_entry(
+    layout: &RowLayout,
+    entry: &PlanEntry,
+    rows: &[u8],
+    out: impl Dest,
+) -> Result<()> {
+    match layout.endian {
+        Endian::Little => decode_into::<Le>(rows, layout.row_bytes, entry, out),
+        Endian::Big => decode_into::<Be>(rows, layout.row_bytes, entry, out),
+    }
+}
+
+/// The output column planned for `entry`.
+fn planned<'a>(columns: &'a mut [Option<Column>], entry: &PlanEntry) -> Result<&'a mut Column> {
+    // The error is only built when it is returned: this runs for every
+    // value of text data.
+    let Some(column) = columns.get_mut(entry.id).and_then(Option::as_mut) else {
+        return Err(Error::Internal {
+            detail: "planned column is missing",
+        });
+    };
+    Ok(column)
+}
+
+/// Decodes every planned column of the first `n` complete rows of `rows`.
+///
+/// # Errors
+///
+/// [`Error::Internal`] when `columns` does not match `plan`.
 pub(crate) fn decode_rows(
     layout: &RowLayout,
     plan: &[PlanEntry],
     rows: &[u8],
     n: usize,
     columns: &mut [Option<Column>],
-) {
+) -> Result<()> {
     let rows = &rows[..n * layout.row_bytes];
-    match layout.endian {
-        Endian::Little => {
-            for entry in plan {
-                let out = columns[entry.id].as_mut().expect("planned column");
-                decode_column::<Le>(rows, layout.row_bytes, entry, out);
-            }
-        }
-        Endian::Big => {
-            for entry in plan {
-                let out = columns[entry.id].as_mut().expect("planned column");
-                decode_column::<Be>(rows, layout.row_bytes, entry, out);
-            }
-        }
+    for entry in plan {
+        decode_entry(layout, entry, rows, planned(columns, entry)?)?;
     }
+    Ok(())
 }
 
 /// Appends one row of already-decoded values.
-pub(crate) fn push_value_row(plan: &[PlanEntry], row: &[f64], columns: &mut [Option<Column>]) {
+///
+/// # Errors
+///
+/// [`Error::Internal`] when `columns` does not match `plan`.
+pub(crate) fn push_value_row(
+    plan: &[PlanEntry],
+    row: &[f64],
+    columns: &mut [Option<Column>],
+) -> Result<()> {
+    let short = || Error::Internal {
+        detail: "a value row is shorter than its layout",
+    };
     for entry in plan {
         let at = entry.field.value_index;
-        let value = row[at];
-        match columns[entry.id].as_mut().expect("planned column") {
-            #[allow(clippy::cast_possible_truncation)]
+        let value = *row.get(at).ok_or_else(short)?;
+        // The imaginary part follows the real part of a complex value.
+        let imaginary = || row.get(at + 1).copied().ok_or_else(short);
+        match planned(columns, entry)? {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Precision::Native stores 32-bit fields as f32 on purpose"
+            )]
             Column::F32(values) => values.push(value as f32),
             Column::F64(values) => values.push(value),
-            #[allow(clippy::cast_possible_truncation)]
-            Column::C32(values) => values.push(Complex32::new(value as f32, row[at + 1] as f32)),
-            Column::C64(values) => values.push(Complex64::new(value, row[at + 1])),
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Precision::Native stores 32-bit fields as f32 on purpose"
+            )]
+            Column::C32(values) => values.push(Complex32::new(value as f32, imaginary()? as f32)),
+            Column::C64(values) => values.push(Complex64::new(value, imaginary()?)),
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
     fn hspice_layout_places_complex_signals_first() {
@@ -374,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn kernel_decodes_selected_columns_natively() {
+    fn kernel_decodes_selected_columns_natively() -> TestResult {
         let layout = RowLayout::hspice(PostVersion::V2013, 3, 0, false, Endian::Little);
         let mut bytes = Vec::new();
         for row in 0..3_u8 {
@@ -384,9 +546,10 @@ mod tests {
         }
         let plan = ColumnPlan::new(&layout, Some(&[SignalId::from_index(2)]), Precision::Native);
         let mut columns = plan.new_columns(0);
-        decode_rows(&layout, &plan.entries, &bytes, 3, &mut columns);
+        decode_rows(&layout, &plan.entries, &bytes, 3, &mut columns)?;
         assert_eq!(columns[0], Some(Column::F64(vec![0.0, 1.0, 2.0])));
         assert!(columns[1].is_none());
         assert_eq!(columns[2], Some(Column::F32(vec![0.0, 100.0, 200.0])));
+        Ok(())
     }
 }

@@ -4,6 +4,8 @@ use std::path::Path;
 
 use hspice_core::{ReadOptions, StreamOptions, WaveformFile};
 
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
 /// xorshift64*, so failures are reproducible.
 struct Rng(u64);
 
@@ -15,8 +17,10 @@ impl Rng {
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
+    /// A value in `0..bound`.
     fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
+        // The remainder is below `bound`, so it always fits in usize.
+        usize::try_from(self.next() % bound as u64).unwrap_or_default()
     }
 }
 
@@ -38,7 +42,7 @@ fn exercise(bytes: Vec<u8>) {
 }
 
 #[test]
-fn mutated_examples_do_not_panic() {
+fn mutated_examples_do_not_panic() -> TestResult {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example");
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for name in [
@@ -49,20 +53,20 @@ fn mutated_examples_do_not_panic() {
         "test_2013.sw0",
         "test_ascii_2001.sw0",
     ] {
-        let original = std::fs::read(dir.join(name)).unwrap();
+        let original = std::fs::read(dir.join(name))?;
         for case in 0..600 {
             let mut bytes = original.clone();
             match case % 3 {
                 // Flip bytes, mostly in the header and record framing.
                 0 => {
-                    for _ in 0..1 + rng.below(8) {
+                    for _ in 0..=rng.below(8) {
                         let limit = if rng.below(2) == 0 {
                             1024.min(bytes.len())
                         } else {
                             bytes.len()
                         };
                         let at = rng.below(limit);
-                        bytes[at] = rng.next() as u8;
+                        bytes[at] = rng.next().to_le_bytes()[0];
                     }
                 }
                 // Truncate anywhere.
@@ -83,6 +87,7 @@ fn mutated_examples_do_not_panic() {
             exercise(bytes);
         }
     }
+    Ok(())
 }
 
 #[test]

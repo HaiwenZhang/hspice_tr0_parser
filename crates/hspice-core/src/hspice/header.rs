@@ -88,12 +88,7 @@ fn read_binary_header_blocks(source: &Source) -> Result<(Vec<u8>, u64, Endian)> 
                 "the header ends before its $&%# marker",
             ));
         }
-        let trailer = endian.expect("set by parse_record_header").read_i32(
-            body[record.payload..record.payload + 4]
-                .try_into()
-                .expect("4 bytes"),
-        );
-        if trailer != record.trailer {
+        if record.trailer_in(&body) != Some(record.trailer) {
             return Err(Error::corrupt(pos, "record header and trailer disagree"));
         }
         // Search only the new bytes plus an overlap for a split marker.
@@ -102,7 +97,7 @@ fn read_binary_header_blocks(source: &Source) -> Result<(Vec<u8>, u64, Endian)> 
         pos += 20 + record.payload as u64;
         if let Some(found) = find(&header[search_from..], HEADER_END_MARKER) {
             header.truncate(search_from + found);
-            return Ok((header, pos, endian.expect("set by parse_record_header")));
+            return Ok((header, pos, record.endian));
         }
     }
 }
@@ -127,6 +122,62 @@ fn field_int(buf: &[u8], (start, end): (usize, usize), field: &'static str) -> R
         .map_err(|error| Error::header(field, format!("{text:?} is not an integer: {error}")))
 }
 
+/// The post version, and where its sweep-size field sits.
+fn parse_post_version(buf: &[u8]) -> Result<(PostVersion, usize)> {
+    let post1 = field_str(buf, POST1, POST1 + 4);
+    let post2 = field_str(buf, POST2, POST2 + 4);
+    match (post1.as_str(), post2.as_str()) {
+        (_, "2001") => Ok((PostVersion::V2001, SWEEP_SIZE2)),
+        (_, "2013") => Ok((PostVersion::V2013, SWEEP_SIZE2)),
+        ("9007" | "9601", _) => Ok((PostVersion::V9601, SWEEP_SIZE1)),
+        // Some third-party writers put 2001/2013 at the 9601 position.
+        ("2001", _) => Ok((PostVersion::V2001, SWEEP_SIZE1)),
+        ("2013", _) => Ok((PostVersion::V2013, SWEEP_SIZE1)),
+        _ => Err(Error::header(
+            "post version",
+            format!("unknown post format {post1:?}/{post2:?}"),
+        )),
+    }
+}
+
+fn parse_type_codes(tokens: &[&str]) -> Result<Vec<i32>> {
+    tokens
+        .iter()
+        .map(|token| {
+            token
+                .parse::<i32>()
+                .map_err(|_| Error::header("type codes", format!("{token:?} is not an integer")))
+        })
+        .collect()
+}
+
+/// The analysis (from the scale's type code) and one column per name; the
+/// first `complex_signals` signals after the scale are complex.
+fn build_columns(names: &[&str], codes: &[i32], complex_signals: usize) -> (Analysis, Vec<Signal>) {
+    let scale_name = names.first().copied().unwrap_or_default();
+    let analysis = match codes.first() {
+        Some(1) => Analysis::Transient,
+        Some(2) => Analysis::Ac,
+        Some(3) => Analysis::Dc,
+        _ => Analysis::from_scale_name(scale_name),
+    };
+    let scale_kind = match analysis {
+        Analysis::Transient => SignalKind::Time,
+        Analysis::Ac => SignalKind::Frequency,
+        _ => SignalKind::Other,
+    };
+    let mut columns = Vec::with_capacity(names.len());
+    columns.push(Signal::new(scale_name).with_kind(scale_kind));
+    for (index, (&name, &code)) in names.iter().zip(codes).enumerate().skip(1) {
+        columns.push(
+            Signal::new(name)
+                .with_kind(SignalKind::from_hspice(name, code))
+                .complex(index <= complex_signals),
+        );
+    }
+    (analysis, columns)
+}
+
 /// Parses the fixed-layout fields of a header (marker removed).
 fn parse_fields(buf: &[u8], encoding: Encoding) -> Result<HspiceHeader> {
     if buf.len() < DESCRIPTION_START {
@@ -139,23 +190,7 @@ fn parse_fields(buf: &[u8], encoding: Encoding) -> Result<HspiceHeader> {
         ));
     }
 
-    let post1 = field_str(buf, POST1, POST1 + 4);
-    let post2 = field_str(buf, POST2, POST2 + 4);
-    let (version, sweep_size_at) = match (post1.as_str(), post2.as_str()) {
-        (_, "2001") => (PostVersion::V2001, SWEEP_SIZE2),
-        (_, "2013") => (PostVersion::V2013, SWEEP_SIZE2),
-        ("9007" | "9601", _) => (PostVersion::V9601, SWEEP_SIZE1),
-        // Some third-party writers put 2001/2013 at the 9601 position.
-        ("2001", _) => (PostVersion::V2001, SWEEP_SIZE1),
-        ("2013", _) => (PostVersion::V2013, SWEEP_SIZE1),
-        _ => {
-            return Err(Error::header(
-                "post version",
-                format!("unknown post format {post1:?}/{post2:?}"),
-            ))
-        }
-    };
-
+    let (version, sweep_size_at) = parse_post_version(buf)?;
     let date = field_str(buf, DATE.0, DATE.1);
     let title = field_str(buf, TITLE_START, DATE.0);
 
@@ -198,17 +233,8 @@ fn parse_fields(buf: &[u8], encoding: Encoding) -> Result<HspiceHeader> {
             ),
         ));
     }
-    let codes = tokens[..num_vectors]
-        .iter()
-        .map(|token| {
-            token
-                .parse::<i32>()
-                .map_err(|_| Error::header("type codes", format!("{token:?} is not an integer")))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let scale_code = codes[0];
-    let is_ac = scale_code == 2;
+    let codes = parse_type_codes(&tokens[..num_vectors])?;
+    let is_ac = codes[0] == 2;
     let complex_signals = if is_ac {
         usize::try_from(num_variables - 1)
             .ok()
@@ -223,28 +249,11 @@ fn parse_fields(buf: &[u8], encoding: Encoding) -> Result<HspiceHeader> {
         0
     };
 
-    let names = &tokens[num_vectors..2 * num_vectors];
-    let scale_name = names[0];
-    let analysis = match scale_code {
-        1 => Analysis::Transient,
-        2 => Analysis::Ac,
-        3 => Analysis::Dc,
-        _ => Analysis::from_scale_name(scale_name),
-    };
-    let scale_kind = match analysis {
-        Analysis::Transient => SignalKind::Time,
-        Analysis::Ac => SignalKind::Frequency,
-        _ => SignalKind::Other,
-    };
-    let mut columns = Vec::with_capacity(num_vectors);
-    columns.push(Signal::new(scale_name).with_kind(scale_kind));
-    for (index, (&name, &code)) in names.iter().zip(&codes).enumerate().skip(1) {
-        columns.push(
-            Signal::new(name)
-                .with_kind(SignalKind::from_hspice(name, code))
-                .complex(index <= complex_signals),
-        );
-    }
+    let (analysis, columns) = build_columns(
+        &tokens[num_vectors..2 * num_vectors],
+        &codes,
+        complex_signals,
+    );
 
     let (sweep, table_count) = if num_sweeps == 1 {
         let count = field_int(buf, (sweep_size_at, sweep_size_at + 10), "sweep size")?;
@@ -274,6 +283,8 @@ fn parse_fields(buf: &[u8], encoding: Encoding) -> Result<HspiceHeader> {
 mod tests {
     use super::*;
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     fn header(description: &str) -> Vec<u8> {
         let mut buf = b"00020000000000009601".to_vec();
         buf.resize(DESCRIPTION_START, b' ');
@@ -282,16 +293,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_names_and_type_codes() {
-        let parsed = parse_fields(&header("1 8 TIME xcur"), Encoding::Binary).unwrap();
+    fn parses_names_and_type_codes() -> TestResult {
+        let parsed = parse_fields(&header("1 8 TIME xcur"), Encoding::Binary)?;
         assert_eq!(parsed.columns[1].name, "xcur");
         assert_eq!(parsed.columns[1].kind, SignalKind::Current);
         assert_eq!(parsed.analysis, Analysis::Transient);
+        Ok(())
     }
 
     #[test]
-    fn too_few_names_is_an_error() {
-        let error = parse_fields(&header("1 1 TIME"), Encoding::Binary).unwrap_err();
+    fn too_few_names_is_an_error() -> TestResult {
+        let error = parse_fields(&header("1 1 TIME"), Encoding::Binary)
+            .err()
+            .ok_or("expected an error")?;
         assert!(
             matches!(
                 error,
@@ -302,6 +316,7 @@ mod tests {
             ),
             "{error}"
         );
+        Ok(())
     }
 
     #[test]
@@ -310,13 +325,13 @@ mod tests {
     }
 
     #[test]
-    fn marker_split_across_header_records_is_found() {
+    fn marker_split_across_header_records_is_found() -> TestResult {
         let mut text = header("1 1 TIME v(a $&");
         let split = text.len();
         text.extend_from_slice(b"%#    ");
         let mut bytes = Vec::new();
         for part in [&text[..split], &text[split..]] {
-            let size = part.len() as i32;
+            let size = i32::try_from(part.len())?;
             for word in [4, size, 4, size] {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
@@ -324,22 +339,25 @@ mod tests {
             bytes.extend_from_slice(&size.to_le_bytes());
         }
         let data_start = bytes.len() as u64;
-        let parsed = read_header(&Source::Bytes(bytes)).unwrap();
+        let parsed = read_header(&Source::Bytes(bytes))?;
         assert_eq!(parsed.columns[1].name, "v(a");
         assert_eq!(parsed.data_start, data_start);
+        Ok(())
     }
 
     #[test]
-    fn missing_marker_is_reported_as_header_error() {
+    fn missing_marker_is_reported_as_header_error() -> TestResult {
         let text = header("1 1 TIME v(a");
-        let size = text.len() as i32;
+        let size = i32::try_from(text.len())?;
         let mut bytes = Vec::new();
         for word in [4, size, 4, size] {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
         bytes.extend_from_slice(&text);
         bytes.extend_from_slice(&size.to_le_bytes());
-        let error = read_header(&Source::Bytes(bytes)).unwrap_err();
+        let error = read_header(&Source::Bytes(bytes))
+            .err()
+            .ok_or("expected an error")?;
         assert!(matches!(
             error,
             Error::InvalidHeader {
@@ -347,5 +365,6 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
     }
 }

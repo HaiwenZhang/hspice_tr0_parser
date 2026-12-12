@@ -587,7 +587,72 @@ impl DType {
     }
 }
 
+/// Mutable view of a column's values, for decoders that write in place.
+#[derive(Debug)]
+pub(crate) enum ColumnMut<'a> {
+    F32(&'a mut [f32]),
+    F64(&'a mut [f64]),
+    C32(&'a mut [Complex32]),
+    C64(&'a mut [Complex64]),
+}
+
+impl ColumnMut<'_> {
+    /// Number of values.
+    pub(crate) const fn len(&self) -> usize {
+        match self {
+            Self::F32(values) => values.len(),
+            Self::F64(values) => values.len(),
+            Self::C32(values) => values.len(),
+            Self::C64(values) => values.len(),
+        }
+    }
+
+    /// A shorter view of values `range`, borrowing this one.
+    pub(crate) fn slice(&mut self, range: std::ops::Range<usize>) -> ColumnMut<'_> {
+        match self {
+            Self::F32(values) => ColumnMut::F32(&mut values[range]),
+            Self::F64(values) => ColumnMut::F64(&mut values[range]),
+            Self::C32(values) => ColumnMut::C32(&mut values[range]),
+            Self::C64(values) => ColumnMut::C64(&mut values[range]),
+        }
+    }
+
+    /// Splits into consecutive views of `size` values (the last may be
+    /// shorter).
+    pub(crate) fn chunks(self, size: usize) -> Vec<Self> {
+        let size = size.max(1);
+        match self {
+            Self::F32(values) => values.chunks_mut(size).map(Self::F32).collect(),
+            Self::F64(values) => values.chunks_mut(size).map(Self::F64).collect(),
+            Self::C32(values) => values.chunks_mut(size).map(Self::C32).collect(),
+            Self::C64(values) => values.chunks_mut(size).map(Self::C64).collect(),
+        }
+    }
+}
+
 impl Column {
+    /// A column of `len` zeros. Real columns are allocated as zeroed memory,
+    /// which the OS supplies lazily, so no thread pays for a fill pass and
+    /// pages are first touched by whichever thread decodes into them.
+    pub(crate) fn zeroed(dtype: DType, len: usize) -> Self {
+        match dtype {
+            DType::F32 => Self::F32(vec![0.0; len]),
+            DType::F64 => Self::F64(vec![0.0; len]),
+            DType::C32 => Self::C32(vec![Complex32::default(); len]),
+            DType::C64 => Self::C64(vec![Complex64::default(); len]),
+        }
+    }
+
+    /// Mutable view of every value.
+    pub(crate) fn values_mut(&mut self) -> ColumnMut<'_> {
+        match self {
+            Self::F32(values) => ColumnMut::F32(values),
+            Self::F64(values) => ColumnMut::F64(values),
+            Self::C32(values) => ColumnMut::C32(values),
+            Self::C64(values) => ColumnMut::C64(values),
+        }
+    }
+
     pub(crate) fn with_capacity(dtype: DType, capacity: usize) -> Self {
         match dtype {
             DType::F32 => Self::F32(Vec::with_capacity(capacity)),
@@ -745,6 +810,20 @@ impl Column {
     /// Moves values from `at` onward into a new column of the same type.
     /// Moves rows `at..` into `tail` (of the same type), replacing its
     /// contents but keeping its allocation.
+    /// Whether a real value from `start` on is an HSPICE end marker.
+    pub(crate) fn has_end_marker_from(&self, start: usize) -> bool {
+        let marker = crate::decode::layout::is_end_marker;
+        match self {
+            Self::F32(values) => values
+                .get(start..)
+                .is_some_and(|values| values.iter().any(|&value| marker(f64::from(value)))),
+            Self::F64(values) => values
+                .get(start..)
+                .is_some_and(|values| values.iter().any(|&value| marker(value))),
+            Self::C32(_) | Self::C64(_) => false,
+        }
+    }
+
     pub(crate) fn move_tail(&mut self, at: usize, tail: &mut Self) {
         fn moved<T: Copy>(values: &mut Vec<T>, at: usize, tail: &mut Vec<T>) {
             tail.clear();
@@ -1064,32 +1143,35 @@ impl Chunk {
 mod tests {
     use super::*;
 
-    fn metadata(names: &[&str]) -> Metadata {
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn metadata(names: &[&str]) -> Result<Metadata> {
         Metadata::new(
             "t",
             Analysis::Transient,
             names.iter().map(|name| Signal::new(*name)).collect(),
         )
-        .unwrap()
     }
 
     #[test]
-    fn resolve_prefers_exact_then_lenient_match() {
-        let meta = metadata(&["TIME", "v(out", "i(vdd"]);
-        assert_eq!(meta.resolve("v(out").unwrap().index(), 1);
-        assert_eq!(meta.resolve("V(OUT)").unwrap().index(), 1);
-        assert_eq!(meta.resolve("time").unwrap(), SignalId::SCALE);
+    fn resolve_prefers_exact_then_lenient_match() -> TestResult {
+        let meta = metadata(&["TIME", "v(out", "i(vdd"])?;
+        assert_eq!(meta.resolve("v(out")?.index(), 1);
+        assert_eq!(meta.resolve("V(OUT)")?.index(), 1);
+        assert_eq!(meta.resolve("time")?, SignalId::SCALE);
         assert!(matches!(
             meta.resolve("v(missing"),
             Err(Error::SignalNotFound { .. })
         ));
+        Ok(())
     }
 
     #[test]
-    fn ambiguous_lenient_names_require_exact_match() {
-        let meta = metadata(&["TIME", "v(a", "V(A)"]);
-        assert_eq!(meta.resolve("V(A)").unwrap().index(), 2);
+    fn ambiguous_lenient_names_require_exact_match() -> TestResult {
+        let meta = metadata(&["TIME", "v(a", "V(A)"])?;
+        assert_eq!(meta.resolve("V(A)")?.index(), 2);
         assert!(meta.resolve("v(A").is_err());
+        Ok(())
     }
 
     #[test]
@@ -1100,8 +1182,8 @@ mod tests {
     }
 
     #[test]
-    fn waveform_rejects_ragged_tables() {
-        let meta = metadata(&["TIME", "v(a"]);
+    fn waveform_rejects_ragged_tables() -> TestResult {
+        let meta = metadata(&["TIME", "v(a"])?;
         let table = Table::new(
             None,
             vec![Column::F64(vec![0.0, 1.0]), Column::F32(vec![1.0])],
@@ -1110,6 +1192,7 @@ mod tests {
             Waveform::new(meta, vec![table]),
             Err(Error::Inconsistent { .. })
         ));
+        Ok(())
     }
 
     #[test]

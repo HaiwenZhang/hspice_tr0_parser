@@ -82,6 +82,14 @@ pub enum Error {
         /// Human-readable explanation.
         detail: String,
     },
+
+    /// An internal invariant was broken. This is a bug in `hspice-core`;
+    /// please report it with the input file if possible.
+    #[error("internal error: {detail} (please report this bug)")]
+    Internal {
+        /// Which invariant failed.
+        detail: &'static str,
+    },
 }
 
 fn path_suffix(path: Option<&PathBuf>) -> String {

@@ -6,10 +6,10 @@
 use tracing::warn;
 
 use crate::decode::layout::RowLayout;
-use crate::decode::machine::{Sink, ValueMachine};
 use crate::error::{Error, Result};
 use crate::hspice::header::find;
 use crate::model::{Analysis, Format, Metadata, Signal, SignalKind};
+use crate::num::{clamp_to_usize, parse_decimal, to_usize};
 use crate::source::Source;
 
 /// One plot of a raw file.
@@ -73,19 +73,19 @@ fn parse_plot_header(data: &[u8], mut pos: usize) -> Result<(PlotHeader, bool, u
         }
         let field = |prefix: &str| trimmed.strip_prefix(prefix).map(str::trim);
         if let Some(value) = field("Title:") {
-            header.title = value.to_owned();
+            value.clone_into(&mut header.title);
             in_variables = false;
         } else if let Some(value) = field("Date:") {
-            header.date = value.to_owned();
+            value.clone_into(&mut header.date);
             in_variables = false;
         } else if let Some(value) = field("Plotname:") {
-            header.plotname = value.to_owned();
+            value.clone_into(&mut header.plotname);
             in_variables = false;
         } else if let Some(value) = field("Flags:") {
             header.complex = value.split_whitespace().any(|flag| flag == "complex");
             in_variables = false;
         } else if let Some(value) = field("No. Variables:") {
-            header.num_variables = parse_count(value, "No. Variables")? as usize;
+            header.num_variables = to_usize(parse_count(value, "No. Variables")?, "No. Variables")?;
             in_variables = false;
         } else if let Some(value) = field("No. Points:") {
             header.num_points = parse_count(value, "No. Points")?;
@@ -211,10 +211,10 @@ pub(crate) fn parse(source: &Source) -> Result<Spice3File> {
                 .min(len);
             (end, Some(end).filter(|&end| end < len))
         } else {
-            let data = source
+            let bytes = source
                 .as_slice()
                 .ok_or_else(|| Error::argument("ASCII raw plots are parsed from memory"))?;
-            match find(&data[start as usize..], b"\nTitle:") {
+            match find(&bytes[clamp_to_usize(start, bytes.len())..], b"\nTitle:") {
                 Some(at) => {
                     let next = start + at as u64 + 1;
                     (next, Some(next))
@@ -278,39 +278,67 @@ pub(crate) fn parse(source: &Source) -> Result<Spice3File> {
     })
 }
 
-/// Feeds one line of ASCII values into `machine`.
-pub(crate) fn push_ascii_line(
+/// Appends the value of one line of ASCII data: `index<TAB>value` starts a
+/// point, continuation lines hold a value. Complex values are `re,im`,
+/// optionally in parentheses, and append both parts.
+pub(crate) fn parse_ascii_line(
     line: &[u8],
-    offset: u64,
+    offset: usize,
     complex: bool,
-    machine: &mut ValueMachine,
-    sink: &mut dyn Sink,
+    out: &mut Vec<f64>,
 ) -> Result<()> {
-    let line = String::from_utf8_lossy(line);
-    let mut tokens = line.split_whitespace();
-    let Some(first) = tokens.next() else {
+    let line = line.trim_ascii();
+    if line.is_empty() {
         return Ok(());
+    }
+    let token = line
+        .iter()
+        .rposition(u8::is_ascii_whitespace)
+        .and_then(|at| line.get(at + 1..))
+        .unwrap_or(line);
+    let invalid = || {
+        Error::corrupt(
+            offset as u64,
+            format!("invalid raw value {:?}", String::from_utf8_lossy(token)),
+        )
     };
-    // A point starts with "index<TAB>value"; continuation lines hold a value.
-    let token = tokens.next_back().unwrap_or(first);
-    let invalid = || Error::corrupt(offset, format!("invalid raw value {token:?}"));
     if complex {
-        let text = token.trim_matches(|c| c == '(' || c == ')');
-        let (re, im) = text.split_once(',').unwrap_or((text, "0"));
-        let re: f64 = re.trim().parse().map_err(|_| invalid())?;
-        let im: f64 = im.trim().parse().map_err(|_| invalid())?;
-        machine.push(re, sink);
-        machine.push(im, sink);
+        let paren = |byte: &u8| matches!(byte, b'(' | b')');
+        let start = token
+            .iter()
+            .position(|byte| !paren(byte))
+            .unwrap_or(token.len());
+        let end = token
+            .iter()
+            .rposition(|byte| !paren(byte))
+            .map_or(start, |last| last + 1);
+        let text = token.get(start..end).unwrap_or_default();
+        let (re, im) = match text.iter().position(|&byte| byte == b',') {
+            Some(comma) => (
+                text.get(..comma).unwrap_or_default(),
+                text.get(comma + 1..).unwrap_or_default(),
+            ),
+            None => (text, &b"0"[..]),
+        };
+        out.push(parse_value(re).ok_or_else(invalid)?);
+        out.push(parse_value(im).ok_or_else(invalid)?);
     } else {
-        let value: f64 = token.parse().map_err(|_| invalid())?;
-        machine.push(value, sink);
+        out.push(parse_value(token).ok_or_else(invalid)?);
     }
     Ok(())
+}
+
+/// A raw-file value: the fast exact path, else the standard parser.
+fn parse_value(text: &[u8]) -> Option<f64> {
+    let text = text.trim_ascii();
+    parse_decimal(text).or_else(|| std::str::from_utf8(text).ok()?.parse().ok())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
     fn plotnames_map_to_analyses() {
@@ -332,12 +360,13 @@ mod tests {
     }
 
     #[test]
-    fn multiple_plots_with_equal_variables_are_found() {
+    fn multiple_plots_with_equal_variables_are_found() -> TestResult {
         let plot = "Title: t\nDate: d\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 2\nVariables:\n\t0\ttime\ttime\n\t1\tv(a)\tvoltage\nValues:\n0\t0.0\n\t1.0\n1\t1.0\n\t2.0\n";
         let text = format!("{plot}{plot}");
-        let parsed = parse(&Source::Bytes(text.into_bytes())).unwrap();
+        let parsed = parse(&Source::Bytes(text.into_bytes()))?;
         assert_eq!(parsed.plots.len(), 2);
         assert_eq!(parsed.metadata.analysis(), Analysis::Transient);
         assert_eq!(parsed.metadata.columns()[1].kind, SignalKind::Voltage);
+        Ok(())
     }
 }

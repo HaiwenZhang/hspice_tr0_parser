@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! hspice-bench <command> <file> [--threads N] [--io auto|mmap|read] [--f64] [--no-cache]
+//!               [--out PATH]
 //!
 //! commands:
 //!   open      parse the header only
@@ -11,6 +12,7 @@
 //!   signal    read the first signal only
 //!   window    read every signal within the middle 1% of the scale
 //!   rows      exact row count from the record index
+//!   convert   convert to `--out` (format from its extension)
 //! ```
 //!
 //! Prints one line: command, seconds, throughput, and peak memory.
@@ -20,8 +22,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use hspice_core::{
-    Column, IoMode, OpenOptions, Precision, ReadOptions, SignalId, StreamOptions, Threads,
-    WaveformFile,
+    convert, Column, ConvertOptions, IoMode, OpenOptions, Precision, ReadOptions, SignalId,
+    StreamOptions, Threads, WaveformFile,
 };
 
 struct Args {
@@ -31,6 +33,7 @@ struct Args {
     io: IoMode,
     precision: Precision,
     no_cache: bool,
+    out: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -44,6 +47,7 @@ fn parse_args() -> Result<Args, String> {
         io: IoMode::Auto,
         precision: Precision::Native,
         no_cache: false,
+        out: None,
     };
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -66,6 +70,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--f64" => parsed.precision = Precision::F64,
             "--no-cache" => parsed.no_cache = true,
+            "--out" => parsed.out = Some(args.next().ok_or("--out needs a path")?),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -75,9 +80,12 @@ fn parse_args() -> Result<Args, String> {
 /// Peak resident memory of this process in MB, where the OS reports it.
 #[cfg(unix)]
 fn peak_rss() -> String {
-    // SAFETY: getrusage only writes into the provided struct.
+    // SAFETY: `rusage` is a plain C struct of integers, for which all-zero
+    // bytes are a valid value.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    // SAFETY: the pointer refers to a live, writable `rusage`, which is all
+    // getrusage writes to. On failure the struct stays zeroed.
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
     let max = u64::try_from(usage.ru_maxrss).unwrap_or(0);
     // macOS reports bytes, other Unix systems kilobytes.
     let bytes = if cfg!(target_os = "macos") {
@@ -93,6 +101,15 @@ fn peak_rss() -> String {
     "n/a".to_owned()
 }
 
+/// `bytes` in GB, for throughput reports.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "throughput is printed with two decimals; f64 is exact to 2^53 bytes"
+)]
+fn gigabytes(bytes: u64) -> f64 {
+    bytes as f64 / 1e9
+}
+
 /// Touches a column so the optimizer cannot drop the work.
 fn sample(column: &Column) -> f64 {
     (0..column.len())
@@ -102,6 +119,17 @@ fn sample(column: &Column) -> f64 {
 }
 
 fn run(args: &Args) -> hspice_core::Result<String> {
+    if args.command == "convert" {
+        let out = args
+            .out
+            .as_deref()
+            .ok_or_else(|| hspice_core::Error::Unsupported {
+                feature: "convert without --out".into(),
+            })?;
+        convert(&args.path, out, &ConvertOptions::new())?;
+        let bytes = std::fs::metadata(out).map_or(0, |meta| meta.len());
+        return Ok(format!("wrote={bytes}"));
+    }
     let file = WaveformFile::open_with(&args.path, &OpenOptions::new().io(args.io))?;
     let metadata = file.metadata().clone();
     let first = metadata
@@ -144,11 +172,17 @@ fn run(args: &Args) -> hspice_core::Result<String> {
                     .signals(Vec::<String>::new())
                     .rows(total / 2..total / 2 + total / 100 + 1),
             )?;
-            let scale = probe.tables()[0]
-                .scale()
+            let scale = probe
+                .tables()
+                .first()
+                .and_then(|table| table.scale())
                 .and_then(Column::to_f64)
                 .unwrap_or_default();
-            let (low, high) = (scale[0], scale[scale.len() - 1]);
+            let (Some(&low), Some(&high)) = (scale.first(), scale.last()) else {
+                return Err(hspice_core::Error::Unsupported {
+                    feature: "window benchmark of an empty file".into(),
+                });
+            };
             let waveform = file.read(&read.scale_range(low..=high))?;
             format!("rows={} window={low:e}..{high:e}", waveform.len())
         }
@@ -180,7 +214,7 @@ fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("error: {error}\nusage: hspice-bench <open|read|stream|stream1|signal|window|rows> <file> [--threads N] [--io auto|mmap|read] [--f64] [--no-cache]");
+            eprintln!("error: {error}\nusage: hspice-bench <open|read|stream|stream1|signal|window|rows|convert> <file> [--threads N] [--io auto|mmap|read] [--f64] [--no-cache] [--out PATH]");
             return ExitCode::from(2);
         }
     };
@@ -188,12 +222,12 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(summary) => {
             let seconds = started.elapsed().as_secs_f64();
-            let bytes = std::fs::metadata(&args.path).map_or(0, |m| m.len()) as f64;
+            let bytes = std::fs::metadata(&args.path).map_or(0, |m| m.len());
             println!(
                 "{} {:.3}s {:.2} GB/s peak_rss={} MB {summary}",
                 args.command,
                 seconds,
-                bytes / seconds / 1e9,
+                gigabytes(bytes) / seconds,
                 peak_rss()
             );
             ExitCode::SUCCESS

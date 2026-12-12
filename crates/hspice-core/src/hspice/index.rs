@@ -7,10 +7,13 @@
 //! a galloping binary search instead of reading the file. Within a segment
 //! the position of any logical byte is computed arithmetically.
 
+use std::convert::Infallible;
+
 use tracing::debug;
 
 use crate::error::Result;
 use crate::hspice::records::{probe_record, Endian};
+use crate::num::clamp_to_usize;
 use crate::source::Source;
 
 /// A run of records with equal payload size.
@@ -31,6 +34,19 @@ impl Segment {
 
     const fn logical_end(&self) -> u64 {
         self.logical + self.payload * self.count
+    }
+
+    /// Record header offset and payload offset of a logical byte inside this
+    /// segment.
+    fn locate(&self, logical: u64) -> Option<(u64, u64)> {
+        let within = logical.checked_sub(self.logical)?;
+        let record = within.checked_div(self.payload)?;
+        (record < self.count).then(|| {
+            (
+                self.physical + record * self.stride(),
+                within % self.payload,
+            )
+        })
     }
 }
 
@@ -63,19 +79,19 @@ impl RecordIndex {
                 return None;
             }
             let trailer = source.read_at(pos + 16 + payload, 4).ok()?;
-            (endian.read_i32(trailer[..4].try_into().ok()?)
-                == endian.read_i32(head[12..16].try_into().ok()?))
-            .then_some(payload)
+            let trailer = trailer.first_chunk::<4>().copied()?;
+            let size = head.get(12..)?.first_chunk::<4>().copied()?;
+            (endian.read_i32(trailer) == endian.read_i32(size)).then_some(payload)
         };
 
         let mut segments = Vec::new();
         let mut pos = start;
         let mut logical = 0;
-        let mut probes = 0_usize;
+        let mut probes = 0_u64;
         while pos < len {
             let remaining = len - pos;
             if remaining < 20 {
-                let tail = source.read_at(pos, remaining as usize).ok()?;
+                let tail = source.read_at(pos, clamp_to_usize(remaining, 20)).ok()?;
                 if tail
                     .iter()
                     .all(|&byte| matches!(byte, b'\n' | b'\r' | b' ' | 0))
@@ -115,7 +131,7 @@ impl RecordIndex {
             // so verify evenly spaced samples and fall back to walking.
             if count > 2 {
                 let misaligned = (1..SAMPLES).any(|sample| !valid(sample * (count - 1) / SAMPLES));
-                probes += SAMPLES as usize;
+                probes += SAMPLES;
                 if misaligned {
                     count = 1;
                     while count < max && valid(count) {
@@ -145,49 +161,109 @@ impl RecordIndex {
         let index = self
             .segments
             .partition_point(|segment| segment.logical_end() <= logical);
-        let segment = self.segments.get(index)?;
-        let within = logical - segment.logical;
-        let record = within / segment.payload;
-        Some((
-            segment.physical + record * segment.stride(),
-            within % segment.payload,
-        ))
+        self.segments.get(index)?.locate(logical)
     }
 
     /// Reads `len` logical bytes starting at `logical`, across records.
-    pub(crate) fn read(&self, source: &Source, mut logical: u64, len: usize) -> Result<Vec<u8>> {
+    pub(crate) fn read(&self, source: &Source, logical: u64, len: usize) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let Some((record, offset)) = self.locate(logical) else {
+        self.read_into(source, logical, len, &mut out)?;
+        Ok(out)
+    }
+
+    /// Appends `len` logical bytes starting at `logical` to `out`, across
+    /// records; fewer only at the end of the data.
+    pub(crate) fn read_into(
+        &self,
+        source: &Source,
+        logical: u64,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.walk(logical, len, |physical, take| {
+            let before = out.len();
+            source.read_into(physical, take, out)?;
+            Ok(out.len() - before == take)
+        })
+    }
+
+    /// Appends `len` logical bytes starting at `logical` to `out`, from
+    /// `data`, which holds the file from offset `base`; fewer when `data`
+    /// ends first.
+    pub(crate) fn copy_logical(
+        &self,
+        data: &[u8],
+        base: u64,
+        logical: u64,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) {
+        let Ok(()) = self.walk::<Infallible>(logical, len, |physical, take| {
+            let piece = physical
+                .checked_sub(base)
+                .and_then(|start| usize::try_from(start).ok())
+                .and_then(|start| data.get(start..start.checked_add(take)?));
+            if let Some(piece) = piece {
+                out.extend_from_slice(piece);
+            }
+            Ok(piece.is_some())
+        });
+    }
+
+    /// Calls `visit(physical offset, length)` for each record piece of the
+    /// logical bytes `logical..logical + len`, in order, until it returns
+    /// `false` or the data ends.
+    fn walk<E>(
+        &self,
+        mut logical: u64,
+        len: usize,
+        mut visit: impl FnMut(u64, usize) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<(), E> {
+        let mut remaining = len;
+        let mut at = self
+            .segments
+            .partition_point(|segment| segment.logical_end() <= logical);
+        while remaining > 0 {
+            let Some(segment) = self.segments.get(at) else {
                 break;
             };
-            let segment = &self.segments[self
-                .segments
-                .partition_point(|segment| segment.logical_end() <= logical)];
-            let available = (segment.payload - offset) as usize;
-            let take = available.min(len - out.len());
-            out.extend_from_slice(&source.read_at(record + 16 + offset, take)?);
+            let Some((record, offset)) = segment.locate(logical) else {
+                break;
+            };
+            let take = clamp_to_usize(segment.payload - offset, remaining);
+            if !visit(record + 16 + offset, take)? {
+                break;
+            }
+            remaining -= take;
             logical += take as u64;
+            if logical >= segment.logical_end() {
+                at += 1;
+            }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::TryFromIntError;
+
     use super::*;
 
-    fn record(out: &mut Vec<u8>, payload: &[u8]) {
-        let size = payload.len() as i32;
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn record(out: &mut Vec<u8>, payload: &[u8]) -> std::result::Result<(), TryFromIntError> {
+        let size = i32::try_from(payload.len())?;
         for word in [4, size / 4, 4, size] {
             out.extend_from_slice(&word.to_le_bytes());
         }
         out.extend_from_slice(payload);
         out.extend_from_slice(&size.to_le_bytes());
+        Ok(())
     }
 
     #[test]
-    fn finds_segments_and_maps_logical_offsets() {
+    fn finds_segments_and_maps_logical_offsets() -> TestResult {
         let mut bytes = Vec::new();
         let mut logical = Vec::new();
         let mut value = 0_u32;
@@ -204,10 +280,10 @@ mod tests {
                 })
                 .collect();
             logical.extend_from_slice(&payload);
-            record(&mut bytes, &payload);
+            record(&mut bytes, &payload)?;
         }
         let source = Source::Bytes(bytes);
-        let index = RecordIndex::build(&source, 0, Endian::Little, 4).unwrap();
+        let index = RecordIndex::build(&source, 0, Endian::Little, 4).ok_or("no record index")?;
 
         let counts: Vec<_> = index
             .segments
@@ -216,21 +292,23 @@ mod tests {
             .collect();
         assert_eq!(counts, [(64, 37), (28, 1), (64, 5), (4, 1)]);
         assert_eq!(index.total, logical.len() as u64);
-        for at in [0_u64, 60, 63, 64, 2368, 2390, 2396, 2700] {
+        for at in [0_usize, 60, 63, 64, 2368, 2390, 2396, 2700] {
             assert_eq!(
-                index.read(&source, at, 12).unwrap(),
-                logical[at as usize..(at as usize + 12).min(logical.len())],
+                index.read(&source, at as u64, 12)?,
+                logical[at..(at + 12).min(logical.len())],
                 "logical offset {at}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn truncated_data_has_no_index() {
+    fn truncated_data_has_no_index() -> TestResult {
         let mut bytes = Vec::new();
-        record(&mut bytes, &[0; 64]);
-        record(&mut bytes, &[0; 64]);
+        record(&mut bytes, &[0; 64])?;
+        record(&mut bytes, &[0; 64])?;
         bytes.truncate(bytes.len() - 10);
         assert!(RecordIndex::build(&Source::Bytes(bytes), 0, Endian::Little, 4).is_none());
+        Ok(())
     }
 }

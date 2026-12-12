@@ -32,9 +32,35 @@ numpy = "0.29"
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 serde_json = "1.0"
+ryu = "1.0"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
 
 # Internal
 hspice-core = { path = "crates/hspice-core" }
+
+# Shared lint policy. CI runs clippy with -D warnings, so every warning here
+# fails the build. Exceptions use #[expect(lint, reason = "...")] at the
+# narrowest scope; clippy.toml exempts tests from the panic-style lints.
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# No panicking shortcuts outside tests: return errors instead.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+# Exceptions must be `#[expect]` with a reason, so stale ones are reported.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
+redundant_clone = "warn"

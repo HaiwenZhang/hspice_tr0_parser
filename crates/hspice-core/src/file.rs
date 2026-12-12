@@ -8,15 +8,20 @@ use std::sync::{Arc, OnceLock};
 use tracing::{debug, warn};
 
 use crate::decode::collect::{Collector, ParallelCollector, Part};
+use crate::decode::direct::{self, ChunkPipeline, Locate, RowAccess, RowSource};
 use crate::decode::layout::{read_prim, ColumnPlan, Precision, RowLayout};
 use crate::decode::machine::{Filter, Machine, Sink, ValueMachine};
+use crate::decode::text::{self, Parsed};
 use crate::error::{Error, Result};
 use crate::hspice::ascii::AsciiValues;
 use crate::hspice::header::{self, HspiceHeader};
 use crate::hspice::index::RecordIndex;
 use crate::hspice::records::{Endian, Next, RecordScanner};
-use crate::model::{Chunk, Encoding, Format, Metadata, PostVersion, SignalId, Table, Waveform};
-use crate::source::{HasSource, IoMode, ScanOptions, SeqReader, Source};
+use crate::model::{
+    Chunk, Column, Encoding, Format, Metadata, PostVersion, SignalId, Table, Waveform,
+};
+use crate::num::{clamp_to_usize, to_usize};
+use crate::source::{HasSource, InMemory, IoMode, ScanOptions, SeqReader, Source};
 use crate::spice3::{self, Spice3File};
 
 // ============================================================================
@@ -47,17 +52,49 @@ impl OpenOptions {
 /// Number of decoding threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Threads {
-    /// One thread for small inputs; for large binary inputs up to one
-    /// thread per pair of selected columns, at most the available cores.
+    /// One thread for small inputs. For large inputs, as many as help: for
+    /// binary data already in memory or the page cache, up to the available
+    /// cores (each decoding a range of rows); otherwise up to one thread per
+    /// pair of selected columns.
     #[default]
     Auto,
     /// Exactly this many decoding threads (1 decodes on the calling thread).
     Fixed(NonZeroUsize),
 }
 
+impl Threads {
+    /// Threads for `bytes` of work: the fixed count, or under
+    /// [`Threads::Auto`] one below `parallel_from` bytes and otherwise the
+    /// available cores, at most `max`.
+    pub(crate) fn resolve(self, bytes: u64, parallel_from: u64, max: usize) -> usize {
+        match self {
+            Self::Fixed(count) => count.get(),
+            Self::Auto if bytes < parallel_from => 1,
+            Self::Auto => std::thread::available_parallelism()
+                .map_or(1, NonZeroUsize::get)
+                .min(max),
+        }
+    }
+}
+
 /// Inputs smaller than this are decoded on one thread under [`Threads::Auto`].
 const PARALLEL_MIN_BYTES: u64 = 64 << 20;
 const PARALLEL_MAX_THREADS: usize = 8;
+/// Row ranges smaller than this are decoded directly on one thread under
+/// [`Threads::Auto`]; thread start-up would cost more than it saves.
+const DIRECT_PARALLEL_MIN_BYTES: u64 = 8 << 20;
+/// Most threads [`Threads::Auto`] uses for direct decoding. Beyond this the
+/// memory system, not the cores, sets the pace.
+const DIRECT_MAX_THREADS: usize = 16;
+/// Text data smaller than this is parsed on one thread under
+/// [`Threads::Auto`].
+const TEXT_PARALLEL_MIN_BYTES: u64 = 8 << 20;
+/// Most threads [`Threads::Auto`] uses to parse text data; the values are
+/// still consumed in order on one thread, which bounds the gain.
+const TEXT_MAX_THREADS: usize = 8;
+/// Most threads [`Threads::Auto`] uses for streaming. Each has a chunk in
+/// flight, so this also bounds the memory a stream holds.
+const STREAM_MAX_THREADS: usize = 8;
 
 /// Selection shared by reading and streaming.
 #[derive(Debug, Clone, Default)]
@@ -179,6 +216,7 @@ pub const DEFAULT_CHUNK_ROWS: usize = 100_000;
 pub struct StreamOptions {
     selection: Selection,
     chunk_rows: usize,
+    threads: Threads,
 }
 
 impl Default for StreamOptions {
@@ -186,6 +224,7 @@ impl Default for StreamOptions {
         Self {
             selection: Selection::default(),
             chunk_rows: DEFAULT_CHUNK_ROWS,
+            threads: Threads::Auto,
         }
     }
 }
@@ -204,6 +243,17 @@ impl StreamOptions {
     #[must_use]
     pub fn chunk_rows(mut self, rows: usize) -> Self {
         self.chunk_rows = rows.max(1);
+        self
+    }
+
+    /// Threads that decode chunks ahead of the reader; [`Threads::Auto`] by
+    /// default. Each holds about one chunk, so memory grows with the count.
+    /// Parallel decoding applies when rows can be located directly (a single
+    /// table of binary data already in memory or the page cache); other data
+    /// is decoded on the calling thread.
+    #[must_use]
+    pub const fn threads(mut self, threads: Threads) -> Self {
+        self.threads = threads;
         self
     }
 }
@@ -233,6 +283,7 @@ enum Kind {
 pub(crate) struct Inner {
     source: Source,
     metadata: Arc<Metadata>,
+    format: Format,
     kind: Kind,
 }
 
@@ -294,6 +345,9 @@ impl WaveformFile {
             return Ok(Self {
                 inner: Arc::new(Inner {
                     metadata: Arc::new(parsed.metadata.clone()),
+                    format: Format::Spice3 {
+                        binary: first.binary,
+                    },
                     kind: Kind::Spice3(Box::new(parsed)),
                     source,
                 }),
@@ -320,12 +374,13 @@ impl WaveformFile {
                 parsed.sweep.is_some(),
             ),
         };
+        let format = Format::Hspice {
+            version: parsed.version,
+            encoding: parsed.encoding,
+        };
         let mut metadata = Metadata::new(parsed.title, parsed.analysis, parsed.columns)?
             .with_date(parsed.date)
-            .with_format(Format::Hspice {
-                version: parsed.version,
-                encoding: parsed.encoding,
-            });
+            .with_format(format);
         if let Some(sweep) = parsed.sweep {
             metadata = metadata.with_sweep(sweep);
         }
@@ -339,6 +394,7 @@ impl WaveformFile {
             inner: Arc::new(Inner {
                 source,
                 metadata: Arc::new(metadata),
+                format,
                 kind: Kind::Hspice(HspiceData {
                     version: parsed.version,
                     encoding: parsed.encoding,
@@ -361,10 +417,7 @@ impl WaveformFile {
     /// Detected format.
     #[must_use]
     pub fn format(&self) -> Format {
-        self.inner
-            .metadata
-            .format()
-            .expect("files always record their format")
+        self.inner.format
     }
 
     /// Number of tables (sweep points, or SPICE3 plots).
@@ -558,7 +611,10 @@ impl WaveformFile {
                 self.logical_scale(data, index, row)
             }
             Kind::Spice3(file) => {
-                let plot = &file.plots[0];
+                let plot = file
+                    .plots
+                    .first()
+                    .ok_or_else(|| Error::argument("the file has no plots"))?;
                 let at = plot.data_start + row * file.layout.row_bytes as u64;
                 let bytes = self.inner.source.read_at(at, 8)?;
                 if bytes.len() < 8 {
@@ -571,7 +627,13 @@ impl WaveformFile {
         }
     }
 
-    fn feeder(&self, selection: &Selection, plan: FeedPlan, filter: Filter) -> Result<Feeder> {
+    fn feeder(
+        &self,
+        selection: &Selection,
+        plan: FeedPlan,
+        filter: Filter,
+        threads: Threads,
+    ) -> Result<Feeder> {
         let options = ScanOptions {
             no_cache: selection.no_cache,
         };
@@ -579,12 +641,15 @@ impl WaveformFile {
         match &inner.kind {
             Kind::Hspice(data) if data.encoding == Encoding::Binary => {
                 let (position, skip) = if plan.start_row > 0 {
-                    let index = self.index(data).expect("windows require an index");
+                    // plan_feed starts past row 0 only when the index exists.
+                    let index = self.index(data).ok_or(Error::Internal {
+                        detail: "window read without a record index",
+                    })?;
                     let logical = plan.start_row * data.layout.row_bytes as u64;
                     let (record, offset) = index
                         .locate(logical)
                         .ok_or_else(|| Error::argument("start row is past the end of the data"))?;
-                    (record, offset as usize)
+                    (record, to_usize(offset, "record offset")?)
                 } else {
                     (data.data_start, 0)
                 };
@@ -602,18 +667,36 @@ impl WaveformFile {
                     skip,
                 })
             }
-            Kind::Hspice(data) => Ok(Feeder::HspiceAscii {
-                inner: Arc::clone(inner),
-                values: AsciiValues::new(data.data_start as usize),
-                machine: ValueMachine::new(&data.layout, data.table_count, None, filter),
-                buffer: Vec::new(),
-            }),
+            Kind::Hspice(data) => {
+                let text = inner.source.len().saturating_sub(data.data_start);
+                Ok(Feeder::HspiceAscii {
+                    inner: Arc::clone(inner),
+                    values: AsciiValues::new(
+                        to_usize(data.data_start, "header size")?,
+                        threads.resolve(text, TEXT_PARALLEL_MIN_BYTES, TEXT_MAX_THREADS),
+                    ),
+                    machine: ValueMachine::new(&data.layout, data.table_count, None, filter),
+                    parts: Vec::new(),
+                })
+            }
             Kind::Spice3(file) => {
                 let rows: Arc<[u64]> = file.plots.iter().map(|plot| plot.points).collect();
-                let first = file.plots.first().expect("at least one plot");
+                let Some(first) = file.plots.first() else {
+                    return Err(Error::Internal {
+                        detail: "SPICE3 file without plots",
+                    });
+                };
+                let plots = file
+                    .plots
+                    .iter()
+                    .map(|plot| (plot.data_start, plot.data_end))
+                    .collect();
                 if first.binary {
                     let start = first.data_start + plan.start_row * file.layout.row_bytes as u64;
-                    let end = file.plots.last().expect("at least one plot").data_end;
+                    let end = file
+                        .plots
+                        .last()
+                        .map_or(first.data_end, |plot| plot.data_end);
                     let reader = SeqReader::new(inner, start, end, options)?;
                     let mut machine =
                         Machine::new(self.layout(), file.plots.len(), Some(rows), filter);
@@ -623,16 +706,10 @@ impl WaveformFile {
                     Ok(Feeder::RawBinary {
                         reader,
                         machine,
-                        plots: file
-                            .plots
-                            .iter()
-                            .map(|plot| (plot.data_start, plot.data_end))
-                            .collect(),
-                        plot: 0,
-                        pos: start,
-                        primed: false,
+                        cursor: PlotCursor::new(plots, start),
                     })
                 } else {
+                    let text = inner.source.len().saturating_sub(first.data_start);
                     Ok(Feeder::RawAscii {
                         inner: Arc::clone(inner),
                         machine: ValueMachine::new(
@@ -641,15 +718,10 @@ impl WaveformFile {
                             Some(rows),
                             filter,
                         ),
-                        plots: file
-                            .plots
-                            .iter()
-                            .map(|plot| (plot.data_start, plot.data_end))
-                            .collect(),
                         complex: file.complex,
-                        plot: 0,
-                        pos: first.data_start,
-                        primed: false,
+                        cursor: PlotCursor::new(plots, first.data_start),
+                        threads: threads.resolve(text, TEXT_PARALLEL_MIN_BYTES, TEXT_MAX_THREADS),
+                        parts: Vec::new(),
                     })
                 }
             }
@@ -658,7 +730,7 @@ impl WaveformFile {
 
     fn estimate_rows(&self, selection: &Selection, plan: FeedPlan) -> usize {
         if let Some(end) = plan.end_row {
-            return (end - plan.start_row) as usize;
+            return clamp_to_usize(end - plan.start_row, usize::MAX);
         }
         let estimate = match &self.inner.kind {
             Kind::Hspice(data) => {
@@ -687,11 +759,12 @@ impl WaveformFile {
                 .max()
                 .unwrap_or(0),
         };
-        let estimate = usize::try_from(estimate).unwrap_or(usize::MAX);
+        let estimate = clamp_to_usize(estimate, usize::MAX);
         match (&selection.rows, selection.scale) {
-            (Some(rows), _) => {
-                estimate.min(usize::try_from(rows.end - rows.start).unwrap_or(usize::MAX))
-            }
+            (Some(rows), _) => estimate.min(clamp_to_usize(
+                rows.end.saturating_sub(rows.start),
+                usize::MAX,
+            )),
             (None, Some(_)) => estimate.min(1 << 16),
             (None, None) => estimate,
         }
@@ -722,6 +795,174 @@ impl WaveformFile {
         }
     }
 
+    /// Rows that can be decoded directly, in parallel by row range: one
+    /// table, a known row count, no per-row filter left after
+    /// [`plan_feed`](Self::plan_feed), and the data in memory or the page
+    /// cache. `None` when that does not hold.
+    fn direct_plan(
+        &self,
+        selection: &Selection,
+        layout: &RowLayout,
+        filter: &Filter,
+        feed: FeedPlan,
+    ) -> Option<DirectPlan<'_>> {
+        let windowed = feed.end_row.is_some();
+        if self.table_count() != 1
+            || layout.sweep.is_some()
+            || selection.no_cache
+            || ((filter.scale.is_some() || filter.rows.is_some()) && !windowed)
+        {
+            return None;
+        }
+        let total = self.row_count(0)?;
+        let end = feed.end_row.unwrap_or(total).min(total);
+        let rows = feed.start_row.min(end)..end;
+        let row_bytes = layout.row_bytes as u64;
+        // Where contiguous rows start (SPICE3), and roughly which bytes of
+        // the file hold the rows.
+        let (data_start, span) = match &self.inner.kind {
+            Kind::Hspice(data) => {
+                let index = self.index(data)?;
+                let physical = |row: u64| {
+                    index
+                        .locate(row * row_bytes)
+                        .map_or(self.inner.source.len(), |(record, offset)| record + offset)
+                };
+                (None, physical(rows.start)..physical(rows.end))
+            }
+            Kind::Spice3(file) => match file.plots.as_slice() {
+                // A plot cut short is decoded sequentially, which reports it.
+                [plot]
+                    if plot.binary
+                        && plot.points.checked_mul(row_bytes).is_some_and(|need| {
+                            plot.data_end.saturating_sub(plot.data_start) >= need
+                        }) =>
+                {
+                    (
+                        Some(plot.data_start),
+                        plot.data_start + rows.start * row_bytes
+                            ..plot.data_start + rows.end * row_bytes,
+                    )
+                }
+                _ => return None,
+            },
+        };
+        let Some(memory) = self.inner.source.in_memory(span) else {
+            debug!("rows are not in the page cache; decoding sequentially");
+            return None;
+        };
+        Some(DirectPlan {
+            rows,
+            memory,
+            data_start,
+        })
+    }
+
+    /// Decodes rows straight into place, in parallel by row range, when
+    /// [`direct_plan`](Self::direct_plan) allows. `None` otherwise.
+    fn read_direct(
+        &self,
+        selection: &Selection,
+        plan: &ColumnPlan,
+        layout: &RowLayout,
+        filter: &Filter,
+        feed: FeedPlan,
+        threads: Threads,
+    ) -> Result<Option<Waveform>> {
+        let Some(direct) = self.direct_plan(selection, layout, filter, feed) else {
+            return Ok(None);
+        };
+        let rows_at = row_source(&self.inner, direct.memory, direct.data_start)?;
+        let rows = direct.rows;
+        let bytes = (rows.end - rows.start).saturating_mul(layout.row_bytes as u64);
+        let threads = threads.resolve(bytes, DIRECT_PARALLEL_MIN_BYTES, DIRECT_MAX_THREADS);
+        if threads == 1 && matches!(direct.memory, InMemory::File(_)) {
+            // One thread is faster on the sequential path, whose reads
+            // overlap decoding on a prefetch thread.
+            return Ok(None);
+        }
+        debug!(threads, rows = rows.end - rows.start, "reading directly");
+        let Some(columns) = direct::read_rows(&rows_at, layout, plan, rows, threads)? else {
+            debug!("data does not match its index; decoding sequentially");
+            return Ok(None);
+        };
+        Ok(Some(Waveform::from_parts(
+            Arc::clone(&self.inner.metadata),
+            vec![Table::from_parts(None, columns)],
+        )))
+    }
+
+    /// A parallel stream engine when [`direct_plan`](Self::direct_plan)
+    /// allows and more than one thread would be used. `None` otherwise.
+    fn direct_stream(
+        &self,
+        options: &StreamOptions,
+        layout: &Arc<RowLayout>,
+        plan: &Arc<ColumnPlan>,
+        filter: &Filter,
+        feed: FeedPlan,
+    ) -> Option<Engine> {
+        let direct = self.direct_plan(&options.selection, layout, filter, feed)?;
+        let rows = direct.rows;
+        let bytes = (rows.end - rows.start).saturating_mul(layout.row_bytes as u64);
+        let threads = options
+            .threads
+            .resolve(bytes, DIRECT_PARALLEL_MIN_BYTES, STREAM_MAX_THREADS);
+        if threads <= 1 {
+            return None;
+        }
+        debug!(threads, rows = rows.end - rows.start, "streaming directly");
+        let access = Arc::new(DirectRows {
+            inner: Arc::clone(&self.inner),
+            data_start: direct.data_start,
+        });
+        let pipeline = match ChunkPipeline::start(
+            &access,
+            layout,
+            plan,
+            rows.clone(),
+            options.chunk_rows,
+            threads,
+        ) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                debug!(%error, "cannot start stream threads; decoding sequentially");
+                return None;
+            }
+        };
+        Some(Engine::Direct(Box::new(DirectEngine {
+            pipeline,
+            restart: Restart {
+                file: self.clone(),
+                options: options.clone(),
+                end_row: rows.end,
+            },
+        })))
+    }
+
+    /// The sequential stream engine for `feed`.
+    fn sequential_stream(
+        &self,
+        options: &StreamOptions,
+        layout: &Arc<RowLayout>,
+        plan: Arc<ColumnPlan>,
+        filter: Filter,
+        feed: FeedPlan,
+    ) -> Result<Sequential> {
+        let feeder = self.feeder(&options.selection, feed, filter, options.threads)?;
+        Ok(Sequential {
+            feeder,
+            collector: Collector::new(
+                Arc::clone(layout),
+                plan,
+                Collector::chunk_capacity(layout, options.chunk_rows),
+            ),
+            chunk_rows: options.chunk_rows,
+            finished: false,
+            strict: options.selection.strict,
+        })
+    }
+
     /// Decodes the selected data.
     ///
     /// # Errors
@@ -735,19 +976,29 @@ impl WaveformFile {
         let plan = Arc::new(self.selection_plan(selection, &layout)?);
         let mut filter = self.filter(selection)?;
         let feed_plan = self.plan_feed(selection, &mut filter)?;
+        if let Some(waveform) = self.read_direct(
+            selection,
+            &plan,
+            &layout,
+            &filter,
+            feed_plan,
+            options.threads,
+        )? {
+            return Ok(waveform);
+        }
         let capacity = self.estimate_rows(selection, feed_plan);
         let threads = self.thread_count(options.threads, &plan);
         debug!(threads, capacity, columns = plan.entries.len(), "reading");
 
-        let mut feeder = self.feeder(selection, feed_plan, filter)?;
+        let mut feeder = self.feeder(selection, feed_plan, filter, options.threads)?;
         let (mut parts, partial) = if threads > 1 {
-            let mut sink = ParallelCollector::new(&layout, &plan, threads, capacity);
+            let mut sink = ParallelCollector::new(&layout, &plan, threads, capacity)?;
             let partial = run_to_end(&mut feeder, &mut sink, selection.strict)?;
-            (sink.finish(), partial)
+            (sink.finish()?, partial)
         } else {
             let mut sink = Collector::new(layout, plan, capacity);
             let partial = run_to_end(&mut feeder, &mut sink, selection.strict)?;
-            (sink.into_parts(), partial)
+            (sink.into_parts()?, partial)
         };
         // An empty table cut off by the end of the data adds nothing.
         if partial && parts.len() > 1 && parts.last().is_some_and(|part| part.len() == 0) {
@@ -774,20 +1025,75 @@ impl WaveformFile {
         let plan = Arc::new(self.selection_plan(selection, &layout)?);
         let mut filter = self.filter(selection)?;
         let feed_plan = self.plan_feed(selection, &mut filter)?;
-        let feeder = self.feeder(selection, feed_plan, filter)?;
+        let engine = match self.direct_stream(options, &layout, &plan, &filter, feed_plan) {
+            Some(engine) => engine,
+            None => Engine::Sequential(Box::new(
+                self.sequential_stream(options, &layout, plan, filter, feed_plan)?,
+            )),
+        };
         Ok(ChunkReader {
             metadata: Arc::clone(&self.inner.metadata),
-            feeder,
-            collector: Collector::new(
-                Arc::clone(&layout),
-                plan,
-                Collector::chunk_capacity(&layout, options.chunk_rows),
-            ),
+            engine,
             chunk_rows: options.chunk_rows,
             next_index: 0,
-            finished: false,
-            strict: selection.strict,
         })
+    }
+}
+
+/// Rows to decode directly, and the data holding them.
+struct DirectPlan<'a> {
+    rows: Range<u64>,
+    memory: InMemory<'a>,
+    /// Where rows start, for contiguous rows (SPICE3); `None` for indexed
+    /// HSPICE records.
+    data_start: Option<u64>,
+}
+
+/// Locates rows of `inner` in `data`.
+fn row_source<'a>(
+    inner: &'a Inner,
+    data: InMemory<'a>,
+    data_start: Option<u64>,
+) -> Result<RowSource<'a>> {
+    let (locate, row_bytes) = match (&inner.kind, data_start) {
+        (Kind::Spice3(file), Some(start)) => (Locate::Contiguous { start }, file.layout.row_bytes),
+        (Kind::Hspice(hspice), None) => {
+            let index = hspice
+                .index
+                .get()
+                .and_then(Option::as_ref)
+                .ok_or(Error::Internal {
+                    detail: "direct decoding without a record index",
+                })?;
+            (Locate::Records(index), hspice.layout.row_bytes)
+        }
+        _ => {
+            return Err(Error::Internal {
+                detail: "direct decoding of rows that cannot be located",
+            })
+        }
+    };
+    Ok(RowSource {
+        data,
+        locate,
+        row_bytes,
+    })
+}
+
+/// Shared ownership of the data a parallel stream decodes.
+struct DirectRows {
+    inner: Arc<Inner>,
+    data_start: Option<u64>,
+}
+
+impl RowAccess for DirectRows {
+    fn row_source(&self) -> Result<RowSource<'_>> {
+        // `direct_plan` checked the page cache before the stream started.
+        row_source(
+            &self.inner,
+            self.inner.source.as_in_memory(),
+            self.data_start,
+        )
     }
 }
 
@@ -817,31 +1123,75 @@ enum Feeder {
         inner: Arc<Inner>,
         values: AsciiValues,
         machine: ValueMachine,
-        buffer: Vec<f64>,
+        parts: Vec<Parsed>,
     },
     RawBinary {
         reader: SeqReader<Inner>,
         machine: Machine,
-        plots: Vec<(u64, u64)>,
-        plot: usize,
-        pos: u64,
-        primed: bool,
+        cursor: PlotCursor,
     },
     RawAscii {
         inner: Arc<Inner>,
         machine: ValueMachine,
-        plots: Vec<(u64, u64)>,
         complex: bool,
-        plot: usize,
-        pos: u64,
-        primed: bool,
+        cursor: PlotCursor,
+        threads: usize,
+        parts: Vec<Parsed>,
     },
+}
+
+/// Position within the data sections of SPICE3 plots.
+struct PlotCursor {
+    /// `(data_start, data_end)` of each plot.
+    plots: Vec<(u64, u64)>,
+    plot: usize,
+    pos: u64,
+    /// The machine has been told about the current plot.
+    primed: bool,
+}
+
+impl PlotCursor {
+    fn new(plots: Vec<(u64, u64)>, pos: u64) -> Self {
+        Self {
+            plots,
+            plot: 0,
+            pos,
+            primed: false,
+        }
+    }
+
+    /// End of the current plot's data, or `None` after the last plot.
+    fn end(&self) -> Option<u64> {
+        self.plots.get(self.plot).map(|&(_, end)| end)
+    }
+
+    /// Moves to the start of the next plot.
+    fn next_plot(&mut self) {
+        self.plot += 1;
+        self.primed = false;
+        if let Some(&(start, _)) = self.plots.get(self.plot) {
+            self.pos = start;
+        }
+    }
 }
 
 /// Bytes of raw binary data fed per step.
 const RAW_STEP: usize = 1 << 20;
-/// Lines of raw ASCII data fed per step.
-const ASCII_STEP: usize = 4096;
+
+/// The whole content of a text source, which `from_source` loads into memory.
+fn text_data(inner: &Inner) -> Result<&[u8]> {
+    inner.source.as_slice().ok_or(Error::Internal {
+        detail: "text data is not in memory",
+    })
+}
+
+const fn fed_or_end(done: bool) -> Step {
+    if done {
+        Step::End
+    } else {
+        Step::Fed
+    }
+}
 
 impl Feeder {
     fn is_done(&self) -> bool {
@@ -857,126 +1207,26 @@ impl Feeder {
                 scanner,
                 machine,
                 skip,
-            } => match scanner.next()? {
-                Next::Record => {
-                    let payload = scanner.payload(*skip)?;
-                    *skip = 0;
-                    machine.push(payload, sink);
-                    Ok(if machine.is_done() {
-                        Step::End
-                    } else {
-                        Step::Fed
-                    })
-                }
-                Next::End => Ok(Step::End),
-                Next::Truncated => Ok(Step::Truncated(scanner.position())),
-            },
+            } => step_records(scanner, machine, skip, sink),
             Self::HspiceAscii {
                 inner,
                 values,
                 machine,
-                buffer,
-            } => {
-                let data = inner.source.as_slice().expect("ASCII data is in memory");
-                buffer.clear();
-                if !values.next_line(data, buffer)? {
-                    return Ok(Step::End);
-                }
-                for &value in buffer.iter() {
-                    machine.push(value, sink);
-                    if machine.is_done() {
-                        return Ok(Step::End);
-                    }
-                }
-                Ok(Step::Fed)
-            }
+                parts,
+            } => step_hspice_ascii(inner, values, machine, parts, sink),
             Self::RawBinary {
                 reader,
                 machine,
-                plots,
-                plot,
-                pos,
-                primed,
-            } => {
-                let Some(&(_, end)) = plots.get(*plot) else {
-                    return Ok(Step::End);
-                };
-                if !*primed {
-                    machine.push(&[], sink);
-                    *primed = true;
-                }
-                if *pos >= end {
-                    *plot += 1;
-                    *primed = false;
-                    if let Some(&(start, _)) = plots.get(*plot) {
-                        *pos = start;
-                    }
-                    return Ok(if machine.is_done() {
-                        Step::End
-                    } else {
-                        Step::Fed
-                    });
-                }
-                let want = (end - *pos).min(RAW_STEP as u64) as usize;
-                let bytes = reader.fill(*pos, want)?;
-                let take = want.min(bytes.len());
-                if take == 0 {
-                    return Ok(Step::Truncated(*pos));
-                }
-                machine.push(&bytes[..take], sink);
-                *pos += take as u64;
-                Ok(if machine.is_done() {
-                    Step::End
-                } else {
-                    Step::Fed
-                })
-            }
+                cursor,
+            } => step_raw_binary(reader, machine, cursor, sink),
             Self::RawAscii {
                 inner,
                 machine,
-                plots,
                 complex,
-                plot,
-                pos,
-                primed,
-            } => {
-                let data = inner.source.as_slice().expect("ASCII data is in memory");
-                let Some(&(_, end)) = plots.get(*plot) else {
-                    return Ok(Step::End);
-                };
-                if !*primed {
-                    machine.prime(sink);
-                    *primed = true;
-                }
-                let end = end as usize;
-                for _ in 0..ASCII_STEP {
-                    if machine.is_done() {
-                        return Ok(Step::End);
-                    }
-                    let start = *pos as usize;
-                    if start >= end {
-                        *plot += 1;
-                        *primed = false;
-                        if let Some(&(next, _)) = plots.get(*plot) {
-                            *pos = next;
-                        }
-                        return Ok(Step::Fed);
-                    }
-                    let line_end = data[start..end]
-                        .iter()
-                        .position(|&byte| byte == b'\n')
-                        .map_or(end, |at| start + at);
-                    spice3::push_ascii_line(
-                        &data[start..line_end],
-                        start as u64,
-                        *complex,
-                        machine,
-                        sink,
-                    )?;
-                    *pos = (line_end + 1) as u64;
-                }
-                Ok(Step::Fed)
-            }
+                cursor,
+                threads,
+                parts,
+            } => step_raw_ascii(inner, machine, *complex, cursor, (*threads, parts), sink),
         }
     }
 
@@ -992,7 +1242,7 @@ impl Feeder {
         }
     }
 
-    fn finish_partial(&mut self, sink: &mut dyn Sink) -> bool {
+    fn finish_partial(&mut self, sink: &mut dyn Sink) -> Result<bool> {
         match self {
             Self::Records { machine, .. } | Self::RawBinary { machine, .. } => {
                 machine.finish_partial(sink)
@@ -1002,6 +1252,128 @@ impl Feeder {
             }
         }
     }
+}
+
+/// Feeds the next HSPICE binary record.
+fn step_records(
+    scanner: &mut RecordScanner<Inner>,
+    machine: &mut Machine,
+    skip: &mut usize,
+    sink: &mut dyn Sink,
+) -> Result<Step> {
+    match scanner.next()? {
+        Next::Record => {
+            let payload = scanner.payload(*skip)?;
+            *skip = 0;
+            machine.push(payload, sink)?;
+            Ok(fed_or_end(machine.is_done()))
+        }
+        Next::End => Ok(Step::End),
+        Next::Truncated => Ok(Step::Truncated(scanner.position())),
+    }
+}
+
+/// Feeds the values of the next batch of HSPICE ASCII lines.
+fn step_hspice_ascii(
+    inner: &Inner,
+    values: &mut AsciiValues,
+    machine: &mut ValueMachine,
+    parts: &mut Vec<Parsed>,
+    sink: &mut dyn Sink,
+) -> Result<Step> {
+    let data = text_data(inner)?;
+    if !values.next_batch(data, parts)? {
+        return Ok(Step::End);
+    }
+    for part in parts.iter_mut() {
+        for &value in &part.values {
+            machine.push(value, sink)?;
+            if machine.is_done() {
+                return Ok(Step::End);
+            }
+        }
+        // Lines past the end of the data are never looked at sequentially,
+        // so an error only counts once the values before it were needed.
+        if let Some(error) = part.error.take() {
+            return Err(error);
+        }
+    }
+    Ok(Step::Fed)
+}
+
+/// Feeds up to [`RAW_STEP`] bytes of SPICE3 binary data.
+fn step_raw_binary(
+    reader: &mut SeqReader<Inner>,
+    machine: &mut Machine,
+    cursor: &mut PlotCursor,
+    sink: &mut dyn Sink,
+) -> Result<Step> {
+    let Some(end) = cursor.end() else {
+        return Ok(Step::End);
+    };
+    if !cursor.primed {
+        machine.push(&[], sink)?;
+        cursor.primed = true;
+    }
+    if cursor.pos >= end {
+        cursor.next_plot();
+        return Ok(fed_or_end(machine.is_done()));
+    }
+    let want = clamp_to_usize(end - cursor.pos, RAW_STEP);
+    let bytes = reader.fill(cursor.pos, want)?;
+    let take = want.min(bytes.len());
+    if take == 0 {
+        return Ok(Step::Truncated(cursor.pos));
+    }
+    machine.push(&bytes[..take], sink)?;
+    cursor.pos += take as u64;
+    Ok(fed_or_end(machine.is_done()))
+}
+
+/// Feeds the next batch of lines of SPICE3 ASCII data, parsed with
+/// `threads` threads into `parts`.
+fn step_raw_ascii(
+    inner: &Inner,
+    machine: &mut ValueMachine,
+    complex: bool,
+    cursor: &mut PlotCursor,
+    (threads, parts): (usize, &mut Vec<Parsed>),
+    sink: &mut dyn Sink,
+) -> Result<Step> {
+    let data = text_data(inner)?;
+    let Some(end) = cursor.end() else {
+        return Ok(Step::End);
+    };
+    if !cursor.primed {
+        machine.prime(sink)?;
+        cursor.primed = true;
+    }
+    if machine.is_done() {
+        return Ok(Step::End);
+    }
+    let end = clamp_to_usize(end, data.len());
+    let start = clamp_to_usize(cursor.pos, end);
+    if start >= end {
+        cursor.next_plot();
+        return Ok(Step::Fed);
+    }
+    let stop = text::parse_batch(data, start..end, threads, parts, |line, at, out| {
+        spice3::parse_ascii_line(line, at, complex, out)
+    });
+    cursor.pos = stop as u64;
+    for part in parts.iter_mut() {
+        for &value in &part.values {
+            machine.push(value, sink)?;
+            if machine.is_done() {
+                return Ok(Step::End);
+            }
+        }
+        // Lines after the last value needed are never looked at.
+        if let Some(error) = part.error.take() {
+            return Err(error);
+        }
+    }
+    Ok(Step::Fed)
 }
 
 /// Handles data that ends before every table is complete.
@@ -1025,7 +1397,7 @@ fn finish_early(
         truncated = offset.is_some(),
         "data ended before the end of the last table; keeping complete rows"
     );
-    Ok(feeder.finish_partial(sink))
+    feeder.finish_partial(sink)
 }
 
 /// Feeds everything; returns whether a partial last table was emitted.
@@ -1054,12 +1426,9 @@ fn run_to_end<S: Sink>(feeder: &mut Feeder, sink: &mut S, strict: bool) -> Resul
 /// Memory use is bounded by the chunk size, independent of the file size.
 pub struct ChunkReader {
     metadata: Arc<Metadata>,
-    feeder: Feeder,
-    collector: Collector,
+    engine: Engine,
     chunk_rows: usize,
     next_index: usize,
-    finished: bool,
-    strict: bool,
 }
 
 impl std::fmt::Debug for ChunkReader {
@@ -1067,18 +1436,60 @@ impl std::fmt::Debug for ChunkReader {
         f.debug_struct("ChunkReader")
             .field("chunk_rows", &self.chunk_rows)
             .field("next_index", &self.next_index)
-            .field("finished", &self.finished)
             .finish_non_exhaustive()
     }
 }
 
-impl ChunkReader {
-    /// Metadata of the file.
-    #[must_use]
-    pub fn metadata(&self) -> &Arc<Metadata> {
-        &self.metadata
-    }
+/// How a [`ChunkReader`] produces chunks.
+enum Engine {
+    /// The record or line state machine on the calling thread.
+    Sequential(Box<Sequential>),
+    /// Worker threads decoding located rows ahead of the reader.
+    Direct(Box<DirectEngine>),
+    /// Stopped after an error.
+    Finished,
+}
 
+/// The parallel engine, and how to continue sequentially if the data does
+/// not match its index.
+struct DirectEngine {
+    pipeline: ChunkPipeline,
+    restart: Restart,
+}
+
+/// What a direct stream needs to continue sequentially from a row.
+struct Restart {
+    file: WaveformFile,
+    options: StreamOptions,
+    end_row: u64,
+}
+
+impl Restart {
+    fn sequential_from(&self, first_row: u64) -> Result<Sequential> {
+        let file = &self.file;
+        let selection = &self.options.selection;
+        let layout = file.layout();
+        let plan = Arc::new(file.selection_plan(selection, &layout)?);
+        let mut filter = file.filter(selection)?;
+        filter.rows = Some(first_row..self.end_row);
+        let feed = FeedPlan {
+            start_row: first_row,
+            end_row: Some(self.end_row),
+        };
+        file.sequential_stream(&self.options, &layout, plan, filter, feed)
+    }
+}
+
+/// The sequential engine: a feeder and the collector it fills.
+struct Sequential {
+    feeder: Feeder,
+    collector: Collector,
+    chunk_rows: usize,
+    finished: bool,
+    strict: bool,
+}
+
+impl Sequential {
     fn next_part(&mut self) -> Result<Option<Part>> {
         loop {
             if let Some(mut part) = self.collector.completed.pop_front() {
@@ -1092,14 +1503,15 @@ impl ChunkReader {
                 return Ok(Some(part));
             }
             if self.finished {
-                let part = self.collector.take_current(None, 0);
+                let part = self.collector.take_current(None, 0)?;
                 return Ok((part.len() > 0).then_some(part));
             }
-            if self.collector.current_len() >= self.chunk_rows {
-                return Ok(Some(
-                    self.collector
-                        .take_current(Some(self.chunk_rows), self.collector.capacity()),
-                ));
+            if self.collector.current_len()? >= self.chunk_rows {
+                let capacity = self.collector.capacity();
+                return self
+                    .collector
+                    .take_current(Some(self.chunk_rows), capacity)
+                    .map(Some);
             }
             match self.feeder.step(&mut self.collector) {
                 Ok(Step::Fed) => {}
@@ -1125,6 +1537,53 @@ impl ChunkReader {
                     return Err(error);
                 }
             }
+        }
+    }
+}
+
+impl ChunkReader {
+    /// Metadata of the file.
+    #[must_use]
+    pub fn metadata(&self) -> &Arc<Metadata> {
+        &self.metadata
+    }
+
+    fn next_part(&mut self) -> Result<Option<Part>> {
+        loop {
+            let next = match &mut self.engine {
+                Engine::Sequential(sequential) => sequential.next_part(),
+                Engine::Direct(direct) => match direct.pipeline.next() {
+                    Ok(direct::Next::Chunk(part)) => Ok(Some(part)),
+                    Ok(direct::Next::End) => Ok(None),
+                    Ok(direct::Next::Fallback { first_row }) => {
+                        debug!(
+                            first_row,
+                            "data does not match its index; continuing sequentially"
+                        );
+                        match direct.restart.sequential_from(first_row) {
+                            Ok(sequential) => {
+                                self.engine = Engine::Sequential(Box::new(sequential));
+                                continue;
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                },
+                Engine::Finished => Ok(None),
+            };
+            if next.is_err() {
+                self.engine = Engine::Finished;
+            }
+            return next;
+        }
+    }
+
+    fn recycle(&mut self, columns: Vec<Option<Column>>) {
+        match &mut self.engine {
+            Engine::Sequential(sequential) => sequential.collector.recycle(columns),
+            Engine::Direct(direct) => direct.pipeline.recycle(columns),
+            Engine::Finished => {}
         }
     }
 
@@ -1160,7 +1619,7 @@ impl ChunkReader {
             return Ok(false);
         };
         let old = std::mem::replace(&mut chunk.columns, part.columns);
-        self.collector.recycle(old);
+        self.recycle(old);
         chunk.index = self.next_index;
         chunk.table = part.table;
         chunk.sweep_value = part.sweep;
@@ -1189,5 +1648,74 @@ impl Iterator for ChunkReader {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.next_chunk().transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::num::NonZeroUsize;
+    use std::path::{Path, PathBuf};
+
+    use super::{ReadOptions, StreamOptions, Threads, WaveformFile};
+    use crate::model::SignalId;
+    use crate::source::Source;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn example(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../example")
+            .join(name)
+    }
+
+    /// `path` opened the way [`IoMode::Auto`](crate::IoMode::Auto) opens a
+    /// large file: read with `pread`, mapped piecewise when cached.
+    fn cached_large_file(path: &Path) -> Result<WaveformFile, Box<dyn std::error::Error>> {
+        // Reading the file puts it in the page cache.
+        let len = std::fs::read(path)?.len() as u64;
+        let source = Source::File {
+            file: File::open(path)?,
+            len,
+            path: path.to_owned(),
+            auto: true,
+        };
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(source.in_memory(0..len).is_some(), "not in the page cache");
+        }
+        Ok(WaveformFile::from_source(source)?)
+    }
+
+    #[test]
+    fn cached_files_decode_through_mapped_windows() -> TestResult {
+        let threads = Threads::Fixed(NonZeroUsize::new(3).ok_or("zero threads")?);
+        for name in ["PinToPinSim.tr0", "test_2001.tr0", "test_9601.tr0"] {
+            let file = cached_large_file(&example(name))?;
+            let rows = file.row_count(0).ok_or("no row count")?;
+            for options in [
+                ReadOptions::new(),
+                ReadOptions::new()
+                    .rows(rows / 3..rows - 1)
+                    .ids([SignalId::from_index(1)]),
+            ] {
+                let expected = file.read(&options.clone().no_cache(true))?;
+                let got = file.read(&options.threads(threads))?;
+                assert_eq!(got.tables(), expected.tables(), "{name}");
+            }
+
+            let options = StreamOptions::new().chunk_rows(333);
+            let expected = file
+                .stream(&options.clone().no_cache(true))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let got = file
+                .stream(&options.threads(threads))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(got.len(), expected.len(), "{name}");
+            for (a, b) in got.iter().zip(&expected) {
+                assert_eq!(a.first_row(), b.first_row(), "{name}");
+                assert!(a.columns().eq(b.columns()), "{name}: chunk {}", a.index());
+            }
+        }
+        Ok(())
     }
 }
