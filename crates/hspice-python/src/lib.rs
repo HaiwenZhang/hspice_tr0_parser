@@ -459,8 +459,7 @@ impl PyWaveform {
 
     fn keys(&self, py: Python<'_>) -> Vec<String> {
         self.first_table()
-            .map(|table| table.bind(py).get().arrays.keys())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |table| table.bind(py).get().arrays.keys())
     }
 
     /// Rows of the first table.

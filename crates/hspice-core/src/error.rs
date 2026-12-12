@@ -93,8 +93,7 @@ pub enum Error {
 }
 
 fn path_suffix(path: Option<&PathBuf>) -> String {
-    path.map(|path| format!(" ({})", path.display()))
-        .unwrap_or_default()
+    path.map_or_else(String::new, |path| format!(" ({})", path.display()))
 }
 
 impl From<io::Error> for Error {

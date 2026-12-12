@@ -135,8 +135,7 @@ fn run(args: &Args) -> hspice_core::Result<String> {
     let first = metadata
         .signals()
         .first()
-        .map(|signal| signal.name.clone())
-        .unwrap_or_default();
+        .map_or_else(String::new, |signal| signal.name.clone());
     let read = ReadOptions::new()
         .threads(args.threads)
         .precision(args.precision)
