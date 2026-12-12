@@ -1,15 +1,22 @@
 package com.hspice;
 
-/**
- * Exception thrown when HSPICE parsing operations fail.
- */
+/** A failed call; {@link #status()} is one of the {@code HSPICE_ERR_*} codes. */
 public class HspiceException extends RuntimeException {
-    
-    public HspiceException(String message) {
+    private final int status;
+
+    public HspiceException(int status, String message) {
         super(message);
+        this.status = status;
     }
 
-    public HspiceException(String message, Throwable cause) {
-        super(message, cause);
+    /** Status code from {@link HspiceLibrary}. */
+    public int status() {
+        return status;
+    }
+
+    static void check(int status) {
+        if (status != HspiceLibrary.HSPICE_OK) {
+            throw new HspiceException(status, HspiceLibrary.INSTANCE.hspice_last_error());
+        }
     }
 }

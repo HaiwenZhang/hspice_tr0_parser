@@ -46,15 +46,18 @@ downcasts values to `f32`; `PostVersion::V2001` stores `f64` values.
 like HSPICE, its records hold whole rows and each table's `f64` end marker is
 written in a record of its own.
 
-The writer accepts transient, AC, and DC `WaveformResult` values. It rejects
+The writer accepts transient, AC, and DC `Waveform` values. It rejects
 operating-point, noise, and unknown analyses; empty or inconsistent tables;
 non-finite or unrepresentable values; non-ASCII names or names containing
 whitespace; and non-AC complex values with a non-zero imaginary component.
 Multiple tables require a sweep parameter and a sweep value for every table.
 
-Compatibility tests round-trip the 9601 TR0, 2001 TR0, 9601 AC0, and 9601 SW0
-fixtures through SPICE3 raw and reproduce every original HSPICE file byte for
-byte. Unit tests also cover generated AC complex data and multi-table sweeps.
+Rewriting the HSPICE files in `example/` (9601 TR0, 2001 TR0, 9601 AC0, 9601
+SW0, and 2013 SW0) reproduces each original byte for byte
+(`tests/format_variants.rs`). Conversion round trips through SPICE3 raw are
+tested in `tests/api.rs`. Files written by other HSPICE releases can differ in
+the copyright string and in where HSPICE flushes short records. The values
+always match.
 
 ## File Structure
 

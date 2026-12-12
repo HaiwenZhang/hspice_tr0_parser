@@ -49,80 +49,32 @@ mvn clean package
 
 ## Usage
 
-### Basic Example
-
 ```java
-import com.hspice.HspiceParser;
-import com.hspice.WaveformResult;
+import com.hspice.HspiceException;
+import com.hspice.HspiceFile;
 
-public class Example {
-    public static void main(String[] args) {
-        // Read HSPICE file
-        try (WaveformResult result = HspiceParser.read("simulation.tr0")) {
-            System.out.println("Title: " + result.getTitle());
-            System.out.println("Analysis: " + result.getAnalysis());
-            System.out.println("Variables: " + result.getNumVars());
-            System.out.println("Points: " + result.getNumPoints());
+try (HspiceFile file = HspiceFile.open("simulation.tr0")) {   // .trN/.acN/.swN or SPICE3 .raw
+    System.out.println(file.title() + " " + file.analysis() + " " + file.format());
+    System.out.println(file.columnNames());                    // scale first
 
-            // List all variables
-            for (Variable var : result.getVariables()) {
-                System.out.println("  " + var.getName() + ": " + var.getType());
-            }
+    long id = file.resolve("v(out)");
+    double[] time = file.readDoubles(0, 0);
+    double[] vout = file.readDoubles(0, id);
 
-            // Get signal data
-            double[] time = result.getRealData("TIME");
-            double[] vout = result.getRealData("v(out)");
+    long[] window = file.findRows(0, 1e-9, 2e-9);              // {start, count}
+    double[] part = file.readDoubles(0, id, window[0], window[1]);
 
-            System.out.printf("Time: %.3e to %.3e%n", time[0], time[time.length - 1]);
-        }
-    }
+    file.stream(new long[] {id}, 100_000, chunk -> {
+        double[] values = chunk.values(id);
+    });
+} catch (HspiceException e) {
+    System.err.println(e.status() + ": " + e.getMessage());
 }
 ```
 
-### Reading SPICE3 Raw Files
+AC files hold complex signals. `file.isComplex(id)` reports this, and `file.readComplex(0, id)` returns interleaved `re, im` values.
 
-```java
-// Auto-detects binary or ASCII format
-try (WaveformResult result = HspiceParser.readRaw("simulation.raw")) {
-    double[] time = result.getRealData("time");
-    double[] vout = result.getRealData("v(out)");
-}
-```
-
-### AC Analysis (Complex Data)
-
-```java
-try (WaveformResult result = HspiceParser.read("simulation.ac0")) {
-    if (result.isComplex(0, 1)) {
-        double[][] data = result.getComplexData("v(out)");
-        double[] real = data[0];
-        double[] imag = data[1];
-    }
-}
-```
-
-## API Reference
-
-### HspiceParser
-
-| Method                 | Description                         |
-| ---------------------- | ----------------------------------- |
-| `read(filename)`       | Read HSPICE file (.tr0, .ac0, .sw0) |
-| `readRaw(filename)`    | Read SPICE3 raw file                |
-| `isLibraryAvailable()` | Check if native library is loaded   |
-
-### WaveformResult
-
-| Method                 | Description                             |
-| ---------------------- | --------------------------------------- |
-| `getTitle()`           | Simulation title                        |
-| `getDate()`            | Simulation date                         |
-| `getAnalysis()`        | Analysis type (TRANSIENT, AC, DC, etc.) |
-| `getScaleName()`       | Scale variable name (TIME, HERTZ)       |
-| `getVariables()`       | List of Variable objects                |
-| `getRealData(name)`    | Get signal data by name                 |
-| `getComplexData(name)` | Get complex signal data                 |
-| `close()`              | Free native resources                   |
+See [docs/api/java.md](../docs/api/java.md) for the full API.
 
 ## Library Path Setup
 

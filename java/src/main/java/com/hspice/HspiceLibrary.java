@@ -2,84 +2,97 @@ package com.hspice;
 
 import com.sun.jna.Library;
 import com.sun.jna.Native;
-import com.sun.jna.Platform;
 import com.sun.jna.Pointer;
+import com.sun.jna.Structure;
+import com.sun.jna.ptr.DoubleByReference;
+import com.sun.jna.ptr.IntByReference;
+import com.sun.jna.ptr.LongByReference;
+import com.sun.jna.ptr.PointerByReference;
 
 /**
- * JNA interface to the native HSPICE waveform parser library.
+ * JNA mapping of {@code include/hspice_tr0_parser.h}. Prefer {@link HspiceFile}.
+ *
+ * <p>{@code size_t} is mapped to {@code long}, which matches 64-bit platforms.
  */
 public interface HspiceLibrary extends Library {
-    
-    /**
-     * Get the library instance.
-     * Loads libhspicetr0parser from the system library path.
-     */
-    HspiceLibrary INSTANCE = Native.load(
-        Platform.isWindows() ? "hspicetr0parser" : "hspicetr0parser",
-        HspiceLibrary.class
-    );
 
-    // ========================================================================
-    // Result Creation and Destruction
-    // ========================================================================
+    HspiceLibrary INSTANCE = Native.load("hspicetr0parser", HspiceLibrary.class);
 
-    /**
-     * Read an HSPICE waveform file (.tr0, .ac0, .sw0).
-     * @param filename Path to the file
-     * @param debug Debug level (0=quiet, 1=info, 2=verbose)
-     * @return Pointer to CWaveformResult, or null on error
-     */
-    Pointer waveform_read(String filename, int debug);
+    int HSPICE_OK = 0;
+    int HSPICE_ERR_IO = 1;
+    int HSPICE_ERR_FORMAT = 2;
+    int HSPICE_ERR_TRUNCATED = 3;
+    int HSPICE_ERR_NOT_FOUND = 4;
+    int HSPICE_ERR_ARG = 5;
+    int HSPICE_ERR_BUFFER = 6;
+    int HSPICE_ERR_INTERNAL = 7;
 
-    /**
-     * Read a SPICE3/ngspice raw file (auto-detects binary/ASCII).
-     * @param filename Path to the raw file
-     * @param debug Debug level
-     * @return Pointer to CWaveformResult, or null on error
-     */
-    Pointer waveform_read_raw(String filename, int debug);
+    String hspice_last_error();
 
-    /**
-     * Free a waveform result.
-     * @param result Pointer returned by waveform_read or waveform_read_raw
-     */
-    void waveform_free(Pointer result);
+    String hspice_version();
 
-    // ========================================================================
-    // Metadata Accessors
-    // ========================================================================
+    int hspice_init_logging(String level);
 
-    String waveform_get_title(Pointer result);
-    String waveform_get_date(Pointer result);
-    String waveform_get_scale_name(Pointer result);
-    int waveform_get_analysis_type(Pointer result);
-    int waveform_get_table_count(Pointer result);
-    int waveform_get_var_count(Pointer result);
-    int waveform_get_point_count(Pointer result);
+    int hspice_open(String path, PointerByReference out);
 
-    // ========================================================================
-    // Variable Accessors
-    // ========================================================================
+    int hspice_open_bytes(byte[] data, long len, PointerByReference out);
 
-    String waveform_get_var_name(Pointer result, int index);
-    int waveform_get_var_type(Pointer result, int index);
+    void hspice_close(Pointer file);
 
-    // ========================================================================
-    // Sweep Data
-    // ========================================================================
+    String hspice_title(Pointer file);
 
-    int waveform_has_sweep(Pointer result);
-    String waveform_get_sweep_param(Pointer result);
-    double waveform_get_sweep_value(Pointer result, int tableIndex);
+    String hspice_date(Pointer file);
 
-    // ========================================================================
-    // Signal Data
-    // ========================================================================
+    String hspice_analysis(Pointer file);
 
-    int waveform_get_data_length(Pointer result, int tableIndex, int varIndex);
-    int waveform_is_complex(Pointer result, int tableIndex, int varIndex);
-    int waveform_get_real_data(Pointer result, int tableIndex, int varIndex,
-                                double[] outBuffer, int maxCount);
-    int waveform_get_complex_data(Pointer result, int tableIndex, int varIndex,
-                                   double[] outReal, double[] outImag, int maxCount);
+    String hspice_format(Pointer file);
+
+    String hspice_sweep_name(Pointer file);
+
+    long hspice_column_count(Pointer file);
+
+    long hspice_table_count(Pointer file);
+
+    int hspice_column(Pointer file, long id, PointerByReference name, IntByReference kind,
+                      IntByReference complex);
+
+    int hspice_resolve(Pointer file, String name, LongByReference id);
+
+    int hspice_row_count(Pointer file, long table, LongByReference rows);
+
+    int hspice_sweep_value(Pointer file, long table, DoubleByReference value, IntByReference hasValue);
+
+    int hspice_find_rows(Pointer file, long table, double t0, double t1, LongByReference start,
+                         LongByReference count);
+
+    int hspice_read_f64(Pointer file, long table, long id, long start, long count, double[] out,
+                        long capacity, LongByReference written);
+
+    int hspice_read_f32(Pointer file, long table, long id, long start, long count, float[] out,
+                        long capacity, LongByReference written);
+
+    int hspice_read_c64(Pointer file, long table, long id, long start, long count, double[] out,
+                        long capacity, LongByReference written);
+
+    int hspice_stream_open(Pointer file, long[] ids, long idCount, long table, long chunkRows,
+                           PointerByReference out);
+
+    int hspice_stream_next(Pointer stream, IntByReference hasChunk);
+
+    int hspice_chunk_info_get(Pointer stream, ChunkInfo info);
+
+    int hspice_chunk_values(Pointer stream, long id, PointerByReference values, LongByReference rows);
+
+    void hspice_stream_close(Pointer stream);
+
+    int hspice_convert(String input, String output, int postVersion);
+
+    /** {@code hspice_chunk_info}. */
+    @Structure.FieldOrder({"rows", "table", "firstRow", "sweepValue"})
+    class ChunkInfo extends Structure {
+        public long rows;
+        public long table;
+        public long firstRow;
+        public double sweepValue;
+    }
 }

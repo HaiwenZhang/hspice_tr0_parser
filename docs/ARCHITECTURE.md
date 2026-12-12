@@ -1,134 +1,91 @@
-# hspice_tr0_parser Architecture
+# Architecture
 
-## 1. Overview
+## 1. Crates
 
 ```mermaid
 graph TB
-    subgraph Workspace["hspice_tr0_parser workspace"]
-        Core["hspice-core<br/>parsers, writers, streaming, shared types"]
-        Python["hspice-python<br/>PyO3 + NumPy"]
-        FFI["hspice-ffi<br/>C ABI"]
-        WASM["hspice-wasm<br/>WebAssembly"]
-        CLI["hspice-cli<br/>native command-line tool"]
-
-        Python --> Core
-        FFI --> Core
-        WASM --> Core
-        CLI --> Core
-    end
-
-    Python --> PyRuntime["Python 3.12–3.14"]
-    FFI --> NativeApps["C, C++, Go, and Java callers"]
-    WASM --> Browser["browser / JavaScript"]
-    CLI --> Shell["shell workflows"]
-    Core --> RustApps["native Rust applications"]
+    Core["hspice-core<br/>formats, decoding, I/O, writers"]
+    Python["hspice-python<br/>PyO3 + NumPy (hspice_tr0_parser._core)"] --> Core
+    FFI["hspice-ffi<br/>C ABI (hspice_*)"] --> Core
+    WASM["hspice-wasm<br/>wasm-bindgen"] --> Core
+    CLI["hspice-cli"] --> Core
+    Bench["hspice-bench<br/>(not published)"] --> Core
+    FFI --> Native["C, C++, Go (cgo), Java (JNA)"]
 ```
 
-The workspace contains five crates. `hspice-core` owns the format-neutral data
-model and all file-format logic; the other crates adapt that API to a specific
-runtime or interface.
+| Crate | Public surface |
+|---|---|
+| `hspice-core` | `WaveformFile` (`open`, `from_bytes`, `read`, `stream`), `Metadata`, `Waveform`/`Table`/`Column`/`Chunk`, `write_hspice`, `write_spice3`, `convert`, `Error` |
+| `hspice-python` | `open`, `from_bytes`, `read`, `convert`, `WaveformFile`, `Waveform`, `Table`, `Chunk`, exception classes |
+| `hspice-ffi` | `hspice_open`, `hspice_read_f64/f32/c64`, `hspice_stream_*`, `hspice_find_rows`, `hspice_convert`, … ([header](../include/hspice_tr0_parser.h)) |
+| `hspice-wasm` | `WaveformFile.fromBytes`, `signal`, `names`, … |
+| `hspice-cli` | `info`, `read`, `stream`, `scan`, `export`, `convert` |
+| `hspice-bench` | Benchmark driver used by `scripts/bench.sh` |
 
-## 2. Crate Responsibilities
+## 2. Core modules
 
-| Crate | Responsibility | Main public surface |
-| ----- | -------------- | ------------------- |
-| `hspice-core` | HSPICE and SPICE3 parsing/writing, streaming, shared types | `read`, `read_raw`, `read_bytes`, `read_raw_bytes`, `write_hspice`, `write_spice3_raw`, streaming functions |
-| `hspice-python` | Python objects and NumPy conversion | `read`, `read_raw`, `convert_to_raw`, `convert_raw_to_hspice`, `stream`, `init_logging` |
-| `hspice-ffi` | Stable C ABI used directly or through other native languages | `waveform_read`, `waveform_read_raw`, `waveform_get_*`, `waveform_stream_*` |
-| `hspice-wasm` | In-memory browser parsing and JavaScript object conversion | `parseHspice`, `parseRaw`, `getSignalNames`, `getSignalData` |
-| `hspice-cli` | Standalone inspection, conversion, streaming, scan, and CSV export | `info`, `read`, `read-raw`, `convert`, `stream`, `scan`, `export` |
+```text
+hspice-core/src/
+├── lib.rs            public exports, read(), open()
+├── error.rs          Error
+├── model.rs          Metadata, Signal, SignalId, Column, Table, Waveform, Chunk, enums
+├── source.rs         Source (mmap | bytes | file), IoMode, SeqReader, Prefetcher
+├── file.rs           WaveformFile, ReadOptions, StreamOptions, ChunkReader, feeders
+├── hspice/
+│   ├── header.rs     HSPICE header (binary records or ASCII), type codes, sweep
+│   ├── records.rs    Fortran record framing, byte-order lock, RecordScanner
+│   ├── ascii.rs      POST=2 fixed-width values
+│   └── index.rs      RecordIndex: logical byte offset → file position
+├── spice3.rs         raw header and plots (binary and ASCII)
+├── decode/
+│   ├── layout.rs     RowLayout (field offsets and types), ColumnPlan, column kernels
+│   ├── machine.rs    table state machines (binary bytes, or ASCII values)
+│   └── collect.rs    Collector (blocked decode), ParallelCollector (column groups)
+└── write.rs          HSPICE and SPICE3 writers, streaming convert
+```
 
-See [CLI.md](CLI.md) for command syntax and output behavior.
-
-Keeping runtime-specific dependencies out of `hspice-core` lets native Rust
-users avoid PyO3, C ABI, WASM, and CLI dependencies.
-
-## 3. Core Data Flow
+## 3. Reading pipeline
 
 ```mermaid
 flowchart LR
-    HspiceFile["HSPICE binary or ASCII<br/>.trN / .acN / .swN"] --> HspiceParser["HSPICE parser"]
-    RawFile["SPICE3 raw<br/>binary or ASCII"] --> RawParser["SPICE3 parser"]
-    Bytes["in-memory bytes"] --> HspiceParser
-    Bytes --> RawParser
-
-    HspiceParser --> Result["WaveformResult"]
-    RawParser --> Result
-
-    Result --> HspiceWriter["HSPICE writer<br/>9601, 2001, or 2013"]
-    Result --> RawWriter["SPICE3 binary writer"]
-    Result --> Bindings["Python / C ABI / WASM / CLI adapters"]
+    Open["open()<br/>sniff format, parse header"] --> Plan["ColumnPlan<br/>selected columns × precision"]
+    Plan --> Window["window planning<br/>RecordIndex binary search"]
+    Window --> Feed["feeder<br/>records / raw bytes / ASCII values"]
+    Feed --> SM["state machine<br/>sweep, rows, end markers, filters"]
+    SM --> Sink{"sink"}
+    Sink --> Col["Collector → Waveform / Chunk"]
+    Sink --> Par["ParallelCollector → Waveform"]
 ```
 
-`WaveformResult` is the interchange type:
+1. **Open.** The format is sniffed from the first bytes. HSPICE headers are parsed from their records (or text). Type codes give the analysis and the signal kinds. A header with fewer names than vectors is an error. SPICE3 plots are listed, and later plots with the same variables become tables. Nothing else is read.
+2. **Row layout.** A `RowLayout` describes one row: byte offsets, `f32` or `f64` per field, complex pairs, the leading sweep value, and the end marker. Every format reduces to a layout. 9601 is all `f32`, 2001 is all `f64`, 2013 has an `f64` scale with `f32` signals, and raw is `f64` or complex `f64` (the scale's imaginary part is dropped).
+3. **Column plan.** The selected columns and the output types. `Precision::Native` keeps each field's stored type, and `F64` widens. Columns that are not selected are never decoded.
+4. **Window planning.** For single-table binary data, `RecordIndex` maps logical data offsets to file positions in O(log segments). HSPICE writes 8192-byte payloads with about ten irregular records per file, so the index is a few dozen segments, built by galloping over records and verified by sampling. A row window, or a scale window on an ascending scale, is found by binary search on the scale, and the scan starts at the first row's record.
+5. **Feeding.** The record scanner checks each record's framing and passes payloads on without copying. Raw binary data is fed in 1 MB runs. ASCII data is parsed to values.
+6. **State machine.** Splits the data stream into tables (sweep value, rows, end marker), carries rows that span records, applies row and scale filters, and stops as soon as the selection is complete.
+7. **Collecting.** Rows are staged into a block of about 256 KB and decoded column by column with tight `chunks_exact` loops. This is 5–7× faster than scattering each value into its own vector. `ParallelCollector` gives each worker thread a group of columns and shares staged blocks through `Arc`, so output order is preserved without merging rows.
 
-```rust
-pub struct WaveformResult {
-    pub title: String,
-    pub date: String,
-    pub analysis: AnalysisType,
-    pub variables: Vec<Variable>,
-    pub sweep_param: Option<String>,
-    pub tables: Vec<DataTable>,
-}
-```
+## 4. I/O
 
-The HSPICE writer supports transient, AC, and DC data. The output extension
-selects and validates the analysis (`.trN`, `.acN`, or `.swN`), while
-`PostVersion::V9601` and `PostVersion::V2001` select `f32` and `f64` storage,
-and `PostVersion::V2013` stores an `f64` scale with `f32` signals.
-At present, HSPICE writing is exposed by the Rust, Python, and CLI interfaces;
-the C ABI and WASM interfaces remain read-only.
+| Mode | When | How |
+|---|---|---|
+| `Mmap` | `IoMode::Auto` for files under 256 MB, and explicit `Mmap` | Zero-copy slices. Sequential reads call `madvise(WILLNEED)` 32 MB ahead |
+| `Read` | `Auto` for larger files | A background thread `pread`s 8 MB blocks two ahead of the decoder. Pages are not mapped into the process, so RSS stays at the working set. `no_cache` sets `F_NOCACHE` (macOS) or `POSIX_FADV_DONTNEED` (Linux) |
+| `Bytes` | `from_bytes`, ASCII inputs | In memory |
 
-## 4. Core Modules
+## 5. Data model invariants
 
-| Module | Purpose |
-| ------ | ------- |
-| `parser` | Parse HSPICE headers (binary or ASCII) and complete in-memory waveforms |
-| `ascii` | Detect HSPICE ASCII post files, normalize their header, decode fixed-width values |
-| `block_reader` | Validate and iterate HSPICE framed records |
-| `data_builder` | Decode the logical value stream (9601/2001/2013 or ASCII values) into column vectors; detect end markers at row boundaries; skip unselected columns |
-| `data_source` | Feed binary records or ASCII lines into the builder; handle truncation and trailing padding |
-| `stream` | Memory-bounded HSPICE iteration over mapped input, across every sweep table |
-| `raw_parser` | Parse binary and ASCII SPICE3 raw files |
-| `hspice_writer` | Validate and write little-endian HSPICE 9601/2001/2013 records |
-| `writer` | Write SPICE3 binary raw files and implement HSPICE-to-raw conversion |
-| `types` | Public result, variable, analysis, precision, and error types |
+- Column 0 is the scale and is always real.
+- Every table has one entry per metadata column (`None` when the column was not selected). All selected columns of a table have the same length.
+- The header names exactly as many columns as the data has.
+- When the metadata names a sweep, every table has a sweep value.
 
-The main core dependencies are `byteorder`, `memmap2`, `num-complex`,
-`thiserror`, and `tracing`. Runtime crates add their own adapter dependencies,
-such as PyO3/NumPy, `wasm-bindgen`, or `clap`.
+`Waveform::new` checks these invariants for waveforms built by users before they are written.
 
-## 5. Build Artifacts
+## 6. Writing
 
-| Crate | Artifact | Typical use |
-| ----- | -------- | ----------- |
-| `hspice-core` | Rust `rlib` | Rust dependency |
-| `hspice-python` | Python extension (`.so`, `.dylib`, or `.pyd`) | `import hspicetr0parser` |
-| `hspice-ffi` | Static and dynamic library (`.a`, `.so`, `.dylib`, or `.dll`) | C ABI / CGO / JNA |
-| `hspice-wasm` | `.wasm` plus generated JavaScript/TypeScript bindings | Browser applications |
-| `hspice-cli` | `hspice-cli` executable | Shell and automation |
+`write_hspice` reproduces HSPICE's layout: fixed-width header fields, type codes, names starting on an 8-byte boundary in 16-byte slots, and 8192-byte records for 9601 and 2001. 2013 data uses whole-row records with a separate end-marker record. The output matches the HSPICE files in `example/` byte for byte. `write_spice3` writes one binary plot per table. `convert` streams `ChunkReader` output into either writer and patches the raw point count when the stream ends. All writers write to `<path>.partial` and rename the file on success.
 
-## 6. Repository Layout
+## 7. Testing
 
-```text
-hspice_tr0_parser/
-├── Cargo.toml
-├── pyproject.toml
-├── hspice_tr0_parser.py        # Compatibility Python wrapper
-├── crates/
-│   ├── hspice-core/
-│   ├── hspice-python/
-│   ├── hspice-ffi/
-│   ├── hspice-wasm/
-│   └── hspice-cli/
-├── include/                    # Public C header
-├── java/                       # Java/JNA wrapper
-├── docs/
-├── tests/                      # Python integration tests
-└── example/                    # HSPICE fixtures and reference data
-```
-
----
-
-_Workspace version: 2.0.0 | Last updated: 2026-12-11_
+See [HOWTOTEST.md](HOWTOTEST.md). The central check is a set of golden checksums: per-column FNV-1a hashes of every decoded value, produced by the 1.x reader. They are compared for every read mode (sequential, parallel, `F64`, streamed at several chunk sizes, and from bytes).

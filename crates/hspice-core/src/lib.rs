@@ -1,220 +1,100 @@
-//! # Waveform File Reader - Core Library
+//! # hspice-core
 //!
-//! A high-performance library for reading SPICE waveform files.
+//! Fast reader and writer for SPICE waveform files:
 //!
-//! ## Supported Formats
+//! - HSPICE binary post files (`.trN`, `.acN`, `.swN`) in the 9601, 2001,
+//!   and 2013 formats, including sweeps and AC data;
+//! - HSPICE ASCII post files (`.OPTION POST=2`);
+//! - SPICE3/ngspice raw files, binary and ASCII, with one or more plots.
 //!
-//! - HSPICE binary (.tr0, .ac0, .sw0)
-//! - HSPICE ASCII post format (`.OPTION POST=2`)
-//! - SPICE3/ngspice raw (binary and ASCII)
-//!
-//! ## Features
-//!
-//! - Memory-mapped file I/O for efficient large file handling
-//! - Support for 9601 (float32), 2001 (float64), and 2013 (mixed precision)
-//!   formats
-//! - Streaming reader for processing very large files
-//! - Bidirectional conversion between HSPICE and SPICE3 raw formats
-//! - Structured logging via `tracing` for diagnostics
-//!
-//! ## Quick Start
+//! ## Reading
 //!
 //! ```rust,no_run
-//! use hspice_core::{read, VectorData};
+//! use hspice_core::{ReadOptions, WaveformFile};
 //!
-//! let result = read("simulation.tr0").unwrap();
-//! println!("Title: {}", result.title);
-//! println!("Analysis: {:?}", result.analysis);
+//! # fn main() -> hspice_core::Result<()> {
+//! let file = WaveformFile::open("simulation.tr0")?;
+//! println!("{} signals", file.metadata().signals().len());
 //!
-//! // Access by name
-//! if let Some(time) = result.get("TIME") {
-//!     println!("Time points: {}", time.len());
-//! }
+//! // Everything, at the file's own precision.
+//! let waveform = file.read(&ReadOptions::new())?;
+//! let out = waveform.get("v(out)").and_then(|column| column.to_f64());
 //!
-//! // Access by index (faster)
-//! for (i, var) in result.variables.iter().enumerate() {
-//!     println!("{}: {:?}", var.name, var.var_type);
-//! }
+//! // Only two signals within a time window.
+//! let window = file.read(
+//!     &ReadOptions::new()
+//!         .signals(["v(out)", "v(in)"])
+//!         .scale_range(1e-9..=2e-9),
+//! )?;
+//! # Ok(())
+//! # }
 //! ```
 //!
-//! ## Streaming for Large Files
+//! ## Streaming
+//!
+//! Streaming keeps memory bounded by the chunk size:
 //!
 //! ```rust,no_run
-//! use hspice_core::read_stream;
+//! use hspice_core::{StreamOptions, WaveformFile};
 //!
-//! let reader = read_stream("large_file.tr0").unwrap();
-//! for chunk in reader {
-//!     let chunk = chunk.unwrap();
-//!     println!("Chunk {}: {:?}", chunk.chunk_index, chunk.time_range);
+//! # fn main() -> hspice_core::Result<()> {
+//! let file = WaveformFile::open("large.tr0")?;
+//! let mut chunks = file.stream(&StreamOptions::new().signals(["v(out)"]).chunk_rows(1 << 16))?;
+//! let mut chunk = chunks.empty_chunk();
+//! while chunks.next_into(&mut chunk)? {
+//!     println!("table {} rows {}..", chunk.table(), chunk.first_row());
 //! }
+//! # Ok(())
+//! # }
 //! ```
 //!
-//! ## Enabling Logging
+//! ## Logging
 //!
-//! This library uses `tracing` for structured logging. To see log output,
-//! initialize a tracing subscriber in your application:
-//!
-//! ```rust,ignore
-//! // Add tracing-subscriber to your Cargo.toml
-//! tracing_subscriber::fmt::init();
-//!
-//! // Now library logs will be visible
-//! let result = hspice_core::read("simulation.tr0").unwrap();
-//! ```
+//! Diagnostics (recovered data, ignored plots) are reported through
+//! [`tracing`]; install a subscriber to see them.
 
-mod ascii;
-mod block_reader;
-mod data_builder;
-mod data_source;
-mod hspice_writer;
-mod parser;
-mod raw_parser;
-mod reader;
-mod stream;
-mod types;
-mod writer;
+mod decode;
+mod encode;
+mod error;
+mod file;
+mod hspice;
+mod model;
+mod num;
+mod parallel;
+mod source;
+mod spice3;
+mod write;
 
-// Re-export public types
-pub use types::{
-    // Core result types
-    AnalysisType,
-    DataTable,
-    // Endianness
-    Endian,
-    // Aliases for compatibility
-    HspiceError,
-    HspiceResult,
-    PostVersion,
-    // Error types
-    Result,
-    VarType,
-    Variable,
-    VectorData,
-    WaveformError,
-    WaveformResult,
-    // Constants
-    COMPLEX_VAR,
-    END_MARKER_2001,
-    END_MARKER_9601,
-    FREQUENCY_TYPE,
-    REAL_VAR,
+use std::path::Path;
+
+pub use decode::layout::Precision;
+pub use error::{Error, Result};
+pub use file::{
+    ChunkReader, OpenOptions, ReadOptions, StreamOptions, Threads, WaveformFile, DEFAULT_CHUNK_ROWS,
+};
+pub use model::{
+    Analysis, Chunk, Column, Complex32, Complex64, DType, Encoding, Format, Metadata, PostVersion,
+    Signal, SignalId, SignalKind, Table, Waveform,
+};
+pub use source::IoMode;
+pub use write::{
+    convert, write_hspice, write_hspice_to, write_spice3, write_spice3_to, ConvertOptions,
 };
 
-// Re-export streaming types
-pub use stream::{
-    read_stream, read_stream_chunked, read_stream_signals, DataChunk, HspiceStreamReader,
-    StreamMetadata, DEFAULT_CHUNK_SIZE,
-};
-
-// Re-export writers
-pub use hspice_writer::write_hspice;
-pub use writer::write_spice3_raw;
-
-// ============================================================================
-// Public API Functions
-// ============================================================================
-
-/// Read a waveform file.
-///
-/// # Arguments
-/// * `filename` - Path to the waveform file (.tr0, .ac0, .sw0)
-///
-/// # Returns
-/// * `Ok(WaveformResult)` - Parsed simulation data
-/// * `Err(WaveformError)` - If file cannot be read or parsed
-///
-/// # Example
-/// ```rust,no_run
-/// let result = hspice_core::read("simulation.tr0").unwrap();
-/// println!("Title: {}", result.title);
-/// println!("Scale: {}", result.scale_name());
-///
-/// // Access signal by name
-/// if let Some(vout) = result.get("v(out") {
-///     println!("v(out: {} points", vout.len());
-/// }
-/// ```
-pub fn read(filename: &str) -> Result<WaveformResult> {
-    parser::hspice_read_impl(filename)
-}
-
-/// Reads an HSPICE waveform from an in-memory byte slice.
-///
-/// `filename_hint` is used only to infer the analysis type when the scale name
-/// is not conclusive.
+/// Opens a waveform file; shorthand for [`WaveformFile::open`].
 ///
 /// # Errors
 ///
-/// Returns [`WaveformError`] when the bytes do not contain a supported HSPICE
-/// binary waveform.
-pub fn read_bytes(data: &[u8], filename_hint: &str) -> Result<WaveformResult> {
-    parser::hspice_read_bytes_impl(data, filename_hint)
+/// See [`WaveformFile::open`].
+pub fn open(path: impl AsRef<Path>) -> Result<WaveformFile> {
+    WaveformFile::open(path)
 }
 
-/// Read a waveform file with debug output.
-///
-/// # Deprecated
-/// This function is deprecated. Use `read()` with a tracing subscriber instead.
-///
-/// # Arguments
-/// * `filename` - Path to the waveform file
-/// * `debug` - Debug level (ignored, use tracing levels instead)
-#[deprecated(since = "1.4.0", note = "Use read() with tracing subscriber instead")]
-pub fn read_debug(filename: &str, _debug: i32) -> Result<WaveformResult> {
-    parser::hspice_read_impl(filename)
-}
-
-/// Convert an HSPICE binary file to SPICE3 raw format.
-///
-/// # Arguments
-/// * `input_path` - Path to the input HSPICE file
-/// * `output_path` - Path for the output SPICE3 .raw file
-///
-/// # Returns
-/// * `Ok(())` - Conversion successful
-/// * `Err(WaveformError)` - If conversion fails
-pub fn read_and_convert(input_path: &str, output_path: &str) -> Result<()> {
-    writer::hspice_to_raw_impl(input_path, output_path)
-}
-
-/// Converts a SPICE3/ngspice raw file to HSPICE binary format.
-///
-/// `V9601` is the most broadly compatible output format. Use `V2001` when
-/// preserving `f64` precision is more important than compatibility with older
-/// tools.
+/// Reads a whole waveform file at native precision.
 ///
 /// # Errors
 ///
-/// Returns an error if the raw file is malformed, its analysis cannot be
-/// represented by HSPICE, or the output cannot be written.
-pub fn convert_raw_to_hspice(
-    input_path: &str,
-    output_path: &str,
-    post_version: PostVersion,
-) -> Result<()> {
-    let result = read_raw(input_path)?;
-    write_hspice(&result, output_path, post_version)
+/// See [`WaveformFile::open`] and [`WaveformFile::read`].
+pub fn read(path: impl AsRef<Path>) -> Result<Waveform> {
+    WaveformFile::open(path)?.read(&ReadOptions::new())
 }
-
-/// Convert an HSPICE binary file to SPICE3 raw format with debug output.
-///
-/// # Deprecated
-/// This function is deprecated. Use `read_and_convert()` with a tracing subscriber instead.
-#[deprecated(
-    since = "1.4.0",
-    note = "Use read_and_convert() with tracing subscriber instead"
-)]
-pub fn read_and_convert_debug(input_path: &str, output_path: &str, _debug: i32) -> Result<()> {
-    writer::hspice_to_raw_impl(input_path, output_path)
-}
-
-// Re-export header parsing for advanced use
-pub use parser::{parse_header_only, HeaderMetadata};
-
-// Re-export SPICE3 raw file reader.
-#[expect(
-    deprecated,
-    reason = "the deprecated symbol remains exported for source compatibility"
-)]
-pub use raw_parser::read_raw_debug;
-pub use raw_parser::{read_raw, read_raw_bytes};

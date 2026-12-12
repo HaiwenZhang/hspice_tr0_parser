@@ -1,139 +1,78 @@
 # Command-Line Interface
 
-`hspice-cli` provides native inspection, conversion, streaming, checksum, and
-CSV-export workflows without a Python runtime.
+`hspice-cli` inspects, reads, streams, converts, and exports waveform files without a Python runtime. It accepts HSPICE binary and ASCII (`.trN`, `.acN`, `.swN`) and SPICE3 raw files. The format is detected from the content.
 
-## Download
+## Download and build
 
-Each `v*` GitHub Release contains ready-to-run archives for Linux x86_64 and
-aarch64, macOS Intel and Apple Silicon, and Windows x86_64. Select the archive
-whose Rust target triple matches the host, extract it, and verify it against
-the release's `SHA256SUMS` file.
-
-## Build and Help
+Each `v*` GitHub Release includes archives for Linux x86_64 and aarch64, macOS Intel and Apple Silicon, and Windows x86_64. Verify downloads against `SHA256SUMS`. To build from source:
 
 ```bash
 cargo build -p hspice-cli --release
 ./target/release/hspice-cli --help
-./target/release/hspice-cli <COMMAND> --help
 ```
 
-Use the global `--log-level trace|debug|info|warn|error` option to control
-diagnostics. Logs and completion messages go to stderr so stdout remains usable
-for JSON, JSON Lines, signal values, or CSV pipelines.
+`--log-level trace|debug|info|warn|error` (default `warn`) controls diagnostics. Diagnostics go to stderr, so stdout stays clean for pipes. The exit status is 0 on success and 1 on error.
 
 ## Commands
 
 | Command | Purpose |
-| ------- | ------- |
-| `info <FILE>` | Parse only an HSPICE header and print metadata |
-| `read <FILE>` | Read a complete HSPICE file |
-| `read-raw <FILE>` | Read a complete binary or ASCII SPICE3 raw file |
-| `convert <INPUT> <OUTPUT>` | Convert HSPICE to SPICE3 raw or raw to HSPICE, based on extensions |
-| `stream <FILE>` | Emit HSPICE chunks as JSON Lines |
-| `scan <FILE>` | Decode HSPICE with bounded memory and print a checksum summary |
-| `export <FILE>` | Export HSPICE or raw data as CSV |
+|---|---|
+| `info FILE [--json]` | Header only: format, analysis, sweep, rows (when known without decoding), and columns |
+| `read FILE [selection] [--values] [--json] [--threads N] [--f64]` | Decode a selection. Prints a summary, or the values as CSV with `--values` |
+| `stream FILE [selection] [--chunk-rows N]` | Stream JSON Lines, one chunk per line |
+| `scan FILE [--chunk-rows N]` | Decode everything with bounded memory, then print rows, scale range, checksum, and time |
+| `export FILE [selection] [-o OUT] [--delimiter C]` | Stream CSV to a file or stdout |
+| `convert IN OUT [--post-version 9601\|2001\|2013]` | Convert HSPICE to and from SPICE3 raw, by streaming |
 
-All commands exit with status 0 on success and 1 when parsing, validation,
-serialization, or file I/O fails.
+**Selection options** (for `read`, `stream`, and `export`):
 
-## Inspect and Read
+| Option | Meaning |
+|---|---|
+| `-s, --signal NAME` | Read this signal; repeat for several. The scale is always included. Names match exactly first, then ignoring case and a trailing `)` |
+| `--t0 X`, `--t1 Y` | Keep rows whose scale lies in `[X, Y]`. Either may be omitted |
+| `--table N` | Only this table (sweep point) |
+| `--strict` | Fail on truncated data instead of keeping the complete rows |
 
-```bash
-hspice-cli info simulation.tr0
-hspice-cli read simulation.tr0
-hspice-cli read simulation.tr0 --json
-hspice-cli read simulation.tr0 --signal "v(out"
-hspice-cli read-raw simulation.raw --json
-```
-
-`info` is HSPICE-only and does not decode waveform samples. `read` and
-`read-raw` print a summary by default. `--json` prints structured metadata and
-table summaries, not every sample. `--signal NAME` prints samples from the
-first table, one real value per line or `real,imag` for a complex signal, and
-takes precedence over `--json`.
-
-## Convert Between HSPICE and SPICE3
-
-The input and output extensions select the direction:
+## Examples
 
 ```bash
-# HSPICE -> SPICE3 binary raw
-hspice-cli convert simulation.tr0 simulation.raw
+hspice-cli info sim.tr0
+hspice-cli info sim.tr0 --json | jq '.signals[].name'
 
-# SPICE3 binary or ASCII raw -> HSPICE 9601 (default)
-hspice-cli convert simulation.raw simulation.tr0
+hspice-cli read sim.tr0                                   # summary with decode time
+hspice-cli read sim.tr0 -s "v(out)" --t0 1e-9 --t1 2e-9 --values > window.csv
+hspice-cli read sweep.sw0 --table 2 --json
 
-# SPICE3 raw -> HSPICE 2001
-hspice-cli convert simulation.raw simulation.tr0 --post-version 2001
+hspice-cli stream huge.tr0 -s "v(out)" --chunk-rows 50000 | python process.py
+hspice-cli scan huge.tr0
+
+hspice-cli export sim.ac0 -o sim.csv                      # complex columns become NAME.re,NAME.im
+hspice-cli convert sim.tr0 sim.raw
+hspice-cli convert sim.raw sim.tr0 --post-version 2001
 ```
 
-Accepted HSPICE extensions are `.trN`, `.acN`, and `.swN`, where `N` is one or
-more digits. Extension matching is case-insensitive. The raw analysis must
-match the HSPICE output extension:
+## Output formats
 
-| Analysis | Required output extension |
-| -------- | ------------------------- |
-| Transient | `.trN` |
-| AC | `.acN` |
-| DC | `.swN` |
+**`read --json`** prints an object with `file`, `title`, `analysis`, `sweep`, `signals` (`index`, `name`, `kind`, `complex`), `tables` (`index`, `sweep_value`, `rows`, `scale_range`), and `seconds`.
 
-`--post-version` accepts `9601`, `2001`, or `2013` and is used only when the
-output is HSPICE. Version 9601 stores `f32` values and is the
-compatibility-oriented default; version 2001 stores `f64` values; version 2013
-stores an `f64` scale with `f32` signals. Operating-point, noise, and unknown
-raw analyses cannot currently be written to HSPICE.
-
-HSPICE-to-raw conversion writes the first data table. Raw-to-HSPICE conversion
-validates names, vector lengths, finite/representable values, and analysis
-compatibility before writing.
-
-## Stream JSON Lines
-
-```bash
-hspice-cli stream large.tr0 --chunk-size 50000
-hspice-cli stream large.tr0 \
-  --signal TIME --signal "v(out" --chunk-size 50000
-```
-
-Each stdout line is one JSON object:
+**`stream`** prints one JSON object per line:
 
 ```json
-{"chunk_index":0,"time_range":[0.0,1e-6],"sweep_index":0,"data":{"TIME":[0.0,1e-9],"v(out":[0.0,0.1]}}
+{"index":0,"table":0,"sweep_value":null,"first_row":0,"scale_range":[0.0,2.5e-9],"data":{"TIME":[...],"v(out":[...]}}
 ```
 
-Complex vectors are arrays of `[real, imaginary]` pairs. The scale is always
-included even when dependent signals are filtered. `--chunk-size` is a minimum
-target because the reader consumes complete HSPICE records. The current stream
-and scan implementations stop at the first data-table end marker; use `read`
-or `export` when every table in a parameter sweep is required.
+Complex values are `[re, im]` pairs.
 
-## Scan with Bounded Memory
+**CSV** (`read --values`, `export`) has a header row. When the file has a sweep, the first column is the sweep parameter. Complex columns are split into `NAME.re` and `NAME.im`. Values are written in the shortest form that round-trips at the column's own precision.
 
-```bash
-hspice-cli scan large.tr0
-hspice-cli scan large.tr0 --chunk-size 250000
-```
+## Conversion
 
-`scan` reports signal, chunk, and point counts; the first and last scale values;
-and a compact floating-point checksum. It is useful for validating that a
-large file can be decoded without printing its samples.
+The output extension selects the target format. `.raw` writes SPICE3 binary raw. `.trN`, `.acN`, and `.swN` write HSPICE, and the extension must match the analysis: transient → `.trN`, AC → `.acN`, DC → `.swN`. Conversion is streamed, so files larger than memory convert in constant memory. Output goes to `OUT.partial` and is renamed when complete, so a failed conversion leaves nothing behind.
 
-## Export CSV
+| `--post-version` | Values |
+|---|---|
+| `9601` (default) | `f32`, the most widely readable |
+| `2001` | `f64` |
+| `2013` | `f64` scale, `f32` signals |
 
-```bash
-# Auto-detect HSPICE versus .raw from the extension; write to stdout
-hspice-cli export simulation.tr0
-
-# Select signals and write a file
-hspice-cli export simulation.tr0 \
-  --signal TIME --signal "v(out" --output output.csv
-
-# Force a parser and choose a delimiter
-hspice-cli export waveform.dat --format raw --delimiter ';' -o output.csv
-```
-
-`--format` accepts `auto`, `hspice`, or `raw`. Auto mode selects the raw parser
-only for a `.raw` extension and uses HSPICE otherwise. Complex columns are
-expanded to `<name>.re` and `<name>.im`. Parameter-sweep output includes a
-leading sweep column and writes all tables.
+HSPICE sweeps become one raw plot per sweep point. Raw files carry no sweep parameter, so multi-plot raw files cannot be written back to HSPICE. Operating-point and noise data cannot be written as HSPICE.

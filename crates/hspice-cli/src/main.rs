@@ -1,105 +1,155 @@
-//! `hspice-cli` — command-line interface to the `hspice-core` parser.
-//!
-//! Mirrors the public API of the `hspice_tr0_parser` Python module so the
-//! project can be used end-to-end without a Python runtime.
+//! `hspice-cli`: command-line access to `hspice-core`.
 
 mod commands;
-mod output;
+mod float;
 
+use std::num::NonZeroUsize;
 use std::process::ExitCode;
-use std::sync::Once;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use hspice_core::{Precision, ReadOptions, StreamOptions, Threads};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "hspice-cli", version, about = "HSPICE / SPICE3 waveform CLI")]
+#[command(name = "hspice-cli", version, about = "HSPICE / SPICE3 waveform tool")]
 struct Cli {
-    /// Tracing log level (trace, debug, info, warn, error).
+    /// Log level (trace, debug, info, warn, error).
     #[arg(long, global = true, default_value = "warn")]
     log_level: String,
 
     #[command(subcommand)]
-    cmd: Cmd,
+    command: Command,
+}
+
+/// Which part of the data to read.
+#[derive(Args, Debug, Clone, Default)]
+pub(crate) struct Selection {
+    /// Signal to read (repeat for several). Default: all.
+    #[arg(long = "signal", short = 's')]
+    pub(crate) signals: Vec<String>,
+    /// Keep rows whose scale value is at least this.
+    #[arg(long)]
+    pub(crate) t0: Option<f64>,
+    /// Keep rows whose scale value is at most this.
+    #[arg(long)]
+    pub(crate) t1: Option<f64>,
+    /// Only this table (sweep point).
+    #[arg(long)]
+    pub(crate) table: Option<usize>,
+    /// Fail on truncated data instead of keeping complete rows.
+    #[arg(long)]
+    pub(crate) strict: bool,
+}
+
+impl Selection {
+    fn scale_range(&self) -> Option<std::ops::RangeInclusive<f64>> {
+        match (self.t0, self.t1) {
+            (None, None) => None,
+            (t0, t1) => Some(t0.unwrap_or(f64::NEG_INFINITY)..=t1.unwrap_or(f64::INFINITY)),
+        }
+    }
+
+    pub(crate) fn read_options(&self) -> ReadOptions {
+        let mut options = ReadOptions::new().strict(self.strict);
+        if !self.signals.is_empty() {
+            options = options.signals(self.signals.clone());
+        }
+        if let Some(range) = self.scale_range() {
+            options = options.scale_range(range);
+        }
+        if let Some(table) = self.table {
+            options = options.table(table);
+        }
+        options
+    }
+
+    pub(crate) fn stream_options(&self) -> StreamOptions {
+        let mut options = StreamOptions::new().strict(self.strict);
+        if !self.signals.is_empty() {
+            options = options.signals(self.signals.clone());
+        }
+        if let Some(range) = self.scale_range() {
+            options = options.scale_range(range);
+        }
+        if let Some(table) = self.table {
+            options = options.table(table);
+        }
+        options
+    }
 }
 
 #[derive(Subcommand)]
-enum Cmd {
-    /// Print only the file header (fast preview, no data read).
+enum Command {
+    /// Print the header: format, analysis, sweep, rows, and signals.
     Info {
-        /// Path to .tr0 / .ac0 / .sw0
+        /// Waveform file (.trN, .acN, .swN, or .raw).
         file: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
 
-    /// Read an HSPICE binary file.
+    /// Read data and print a summary, or values with --values.
     Read {
-        /// Path to .tr0 / .ac0 / .sw0
+        /// Waveform file.
         file: String,
-        /// Emit structured JSON instead of human-readable summary.
+        #[command(flatten)]
+        selection: Selection,
+        /// Print the selected values as columns instead of a summary.
+        #[arg(long)]
+        values: bool,
+        /// Print the summary as JSON.
         #[arg(long)]
         json: bool,
-        /// Dump a single signal's values, one per line (real) or `re,im` (complex).
+        /// Decoding threads (default: automatic).
         #[arg(long)]
-        signal: Option<String>,
+        threads: Option<NonZeroUsize>,
+        /// Widen values to 64-bit.
+        #[arg(long)]
+        f64: bool,
     },
 
-    /// Read a SPICE3 / ngspice raw file (auto-detects binary / ASCII).
-    ReadRaw {
-        /// Path to .raw
-        file: String,
-        /// Emit structured JSON instead of human-readable summary.
-        #[arg(long)]
-        json: bool,
-        /// Dump a single signal's values.
-        #[arg(long)]
-        signal: Option<String>,
-    },
-
-    /// Convert HSPICE to SPICE3 raw, or SPICE3 raw to HSPICE.
+    /// Convert between HSPICE and SPICE3 raw; the output extension selects
+    /// the format. Streams, so memory use does not grow with file size.
     Convert {
-        /// Input .raw, .tr0, .ac0, or .sw0 file.
+        /// Input waveform file.
         input: String,
-        /// Output path; its extension selects the target format.
+        /// Output path: .raw, or .trN/.acN/.swN.
         output: String,
-        /// HSPICE output precision (used only when the output is HSPICE).
+        /// HSPICE output format.
         #[arg(long, value_enum, default_value_t = PostVersionArg::V9601)]
         post_version: PostVersionArg,
     },
 
-    /// Stream an HSPICE file as JSON Lines, one chunk per line.
+    /// Stream data as JSON Lines, one chunk per line.
     Stream {
-        /// Path to the HSPICE file
+        /// Waveform file.
         file: String,
-        /// Minimum data points per chunk.
+        #[command(flatten)]
+        selection: Selection,
+        /// Rows per chunk.
         #[arg(long, default_value_t = 10_000)]
-        chunk_size: usize,
-        /// Signal filter (repeat for multiple): --signal TIME --signal "v(out"
-        #[arg(long)]
-        signal: Vec<String>,
+        chunk_rows: usize,
     },
 
-    /// Decode and checksum a complete HSPICE file with bounded memory.
+    /// Decode a whole file with bounded memory and print a checksum.
     Scan {
-        /// Path to the HSPICE file.
+        /// Waveform file.
         file: String,
-        /// Minimum data points per chunk.
+        /// Rows per chunk.
         #[arg(long, default_value_t = 100_000)]
-        chunk_size: usize,
+        chunk_rows: usize,
     },
 
-    /// Export a waveform file as CSV.
+    /// Export data as CSV (streamed).
     Export {
-        /// Input waveform file
+        /// Waveform file.
         file: String,
-        /// Output CSV path (default: stdout)
+        #[command(flatten)]
+        selection: Selection,
+        /// Output path (default: stdout).
         #[arg(long, short)]
         output: Option<String>,
-        /// Parser to use. `auto` picks SPICE3 raw for `.raw`, HSPICE otherwise.
-        #[arg(long, value_enum, default_value_t = commands::ExportFormat::Auto)]
-        format: commands::ExportFormat,
-        /// Restrict to these signals (repeat). Default: all variables.
-        #[arg(long)]
-        signal: Vec<String>,
         /// Field delimiter.
         #[arg(long, default_value_t = ',')]
         delimiter: char,
@@ -108,13 +158,13 @@ enum Cmd {
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum PostVersionArg {
-    /// 32-bit values; widest compatibility with WaveView.
+    /// 32-bit values; widest compatibility.
     #[value(name = "9601")]
     V9601,
-    /// 64-bit values; preserves double precision.
+    /// 64-bit values.
     #[value(name = "2001")]
     V2001,
-    /// 64-bit scale, 32-bit signals; HSPICE POST_VERSION=2013.
+    /// 64-bit scale, 32-bit signals.
     #[value(name = "2013")]
     V2013,
 }
@@ -129,54 +179,63 @@ impl From<PostVersionArg> for hspice_core::PostVersion {
     }
 }
 
-static LOGGING_INIT: Once = Once::new();
-
-fn init_logging(level: &str) {
-    LOGGING_INIT.call_once(|| {
-        let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("warn"));
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(false)
-            .with_writer(std::io::stderr)
-            .init();
-    });
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    init_logging(&cli.log_level);
+    let filter = EnvFilter::try_new(&cli.log_level).unwrap_or_else(|_| EnvFilter::new("warn"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
 
-    let result = match &cli.cmd {
-        Cmd::Info { file } => commands::cmd_info(file),
-        Cmd::Read { file, json, signal } => commands::cmd_read(file, *json, signal.as_deref()),
-        Cmd::ReadRaw { file, json, signal } => {
-            commands::cmd_read_raw(file, *json, signal.as_deref())
+    let result = match cli.command {
+        Command::Info { file, json } => commands::info(&file, json),
+        Command::Read {
+            file,
+            selection,
+            values,
+            json,
+            threads,
+            f64,
+        } => {
+            let mut options = selection
+                .read_options()
+                .threads(threads.map_or(Threads::Auto, Threads::Fixed));
+            if f64 {
+                options = options.precision(Precision::F64);
+            }
+            commands::read(&file, &options, values, json)
         }
-        Cmd::Convert {
+        Command::Convert {
             input,
             output,
             post_version,
-        } => commands::cmd_convert(input, output, (*post_version).into()),
-        Cmd::Stream {
+        } => commands::convert(&input, &output, post_version.into()),
+        Command::Stream {
             file,
-            chunk_size,
-            signal,
-        } => commands::cmd_stream(file, *chunk_size, signal),
-        Cmd::Scan { file, chunk_size } => commands::cmd_scan(file, *chunk_size),
-        Cmd::Export {
+            selection,
+            chunk_rows,
+        } => commands::stream(&file, &selection.stream_options().chunk_rows(chunk_rows)),
+        Command::Scan { file, chunk_rows } => commands::scan(&file, chunk_rows),
+        Command::Export {
             file,
+            selection,
             output,
-            format,
-            signal,
             delimiter,
-        } => commands::cmd_export(file, output.as_deref(), *format, signal, *delimiter),
+        } => commands::export(
+            &file,
+            &selection.stream_options(),
+            output.as_deref(),
+            delimiter,
+        ),
     };
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {}", e);
-            ExitCode::from(1)
+        // A closed pipe (e.g. `| head`) is a normal way to stop reading.
+        Ok(()) | Err(commands::CliError::BrokenPipe) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
         }
     }
 }

@@ -1,287 +1,155 @@
-# Rust API Documentation
-
-This document covers the Rust API for `hspice-core`.
-
-## Installation
+# Rust API (`hspice-core`)
 
 ```toml
 [dependencies]
 hspice-core = { git = "https://github.com/HaiwenZhang/hspice_tr0_parser" }
 ```
 
-## API Reference
+## Overview
 
-### Core Functions
+| Item | Purpose |
+|---|---|
+| `WaveformFile` | An open file. `open`, `open_with`, and `from_bytes` parse only the header |
+| `Metadata` | Title, date, analysis, format, columns (`Signal`), and sweep name |
+| `ReadOptions` → `Waveform` | Decode a selection into memory |
+| `StreamOptions` → `ChunkReader` | Decode a selection chunk by chunk, with bounded memory |
+| `Waveform` → `Table` → `Column` | Decoded data. `Column` is `F32`, `F64`, `C32`, or `C64` |
+| `write_hspice`, `write_spice3`, `convert` | Writers and streaming conversion |
+| `Error` | Structured, `#[non_exhaustive]` error type |
 
-#### `read(filename: &str) -> Result<WaveformResult>`
+Column 0 of every file is the **scale** (time, frequency, or the swept variable). It is always real. The signals follow it. `SignalId` indexes the columns, and `SignalId::SCALE` is column 0.
 
-Read an HSPICE binary waveform file.
+## Opening
 
 ```rust
-use hspice_core::read;
+use hspice_core::{IoMode, OpenOptions, WaveformFile};
 
-let result = read("simulation.tr0")?;
-println!("Title: {}", result.title);
-println!("Analysis: {:?}", result.analysis);
+let file = WaveformFile::open("sim.tr0")?;                 // detects HSPICE binary/ASCII or SPICE3 raw
+let file = WaveformFile::open_with("sim.tr0", &OpenOptions::new().io(IoMode::Read))?;
+let file = WaveformFile::from_bytes(std::fs::read("sim.raw")?)?;
+
+let metadata = file.metadata();
+println!("{} {} {}", metadata.title(), metadata.analysis(), file.format());
+for signal in metadata.signals() {
+    println!("{} {} complex={}", signal.name, signal.kind, signal.complex);
+}
+println!("tables={} rows={:?}", file.table_count(), file.row_count(0));
 ```
 
-#### `read_bytes(data: &[u8], filename_hint: &str) -> Result<WaveformResult>`
+`IoMode::Auto` (the default) memory-maps files under 256 MB. Larger files are read sequentially by a background prefetch thread, so the page cache does not inflate the process RSS. `row_count` is exact and needs no decoding for binary SPICE3 plots and for single-table HSPICE binary files. The HSPICE case uses a record index built on first use, which takes about 0.1 s for a 20 GB file. It returns `None` in other cases.
 
-Read HSPICE data from memory. `filename_hint` is used only when the analysis
-cannot be inferred from the header scale.
-
-#### `read_and_convert(input: &str, output: &str) -> Result<()>`
-
-Convert HSPICE file to SPICE3 raw format.
+## Names
 
 ```rust
-hspice_core::read_and_convert("input.tr0", "output.raw")?;
+let id = file.resolve("v(out)")?;   // exact match, then ignoring case and a trailing ')'
+let ids = file.metadata().resolve_all(["v(out)", "i(vdd)"])?;
 ```
 
-This conversion writes the first data table. For direct control, parse the
-input and call `write_spice3_raw(&result, output)`.
+HSPICE writes `v(out)` as `v(out`. Both spellings resolve. An ambiguous lenient match is an error.
 
-#### `read_raw(filename: &str) -> Result<WaveformResult>`
-
-Read a SPICE3/ngspice raw file (auto-detects binary/ASCII format).
+## Reading
 
 ```rust
-use hspice_core::read_raw;
+use std::num::NonZeroUsize;
+use hspice_core::{Precision, ReadOptions, Threads};
 
-let result = read_raw("simulation.raw")?;
-println!("Title: {}", result.title);
-println!("Analysis: {:?}", result.analysis);
+let waveform = file.read(&ReadOptions::new())?;            // everything, native precision
+
+let window = file.read(
+    &ReadOptions::new()
+        .signals(["v(out)", "v(in)"])      // the scale is always included
+        .scale_range(1e-9..=2e-9)          // or .rows(a..b)
+        .table(0)                          // or .tables(0..3)
+        .precision(Precision::F64)         // default Precision::Native
+        .threads(Threads::Fixed(NonZeroUsize::new(4).unwrap()))   // default Threads::Auto
+        .strict(true),                     // fail on truncated data
+)?;
+
+for table in window.tables() {
+    let scale = table.scale().unwrap().to_f64().unwrap();   // Cow<[f64]>
+    let out = table.column(id).unwrap();
+    match out {
+        hspice_core::Column::F32(values) => { /* &Vec<f32>, no copy */ }
+        hspice_core::Column::F64(values) => { /* &Vec<f64> */ }
+        complex => { let values = complex.to_c64(); /* Cow<[Complex64]> */ }
+    }
+    println!("sweep={:?} rows={}", table.sweep_value(), table.len());
+}
+let first_table_out = waveform.get("v(out)");
 ```
 
-#### `read_raw_bytes(data: &[u8]) -> Result<WaveformResult>`
+- **Native precision.** 9601 data is `f32` and 2001 data is `f64`. In 2013 data the scale is `f64` and the signals are `f32`. ASCII and SPICE3 data are `f64`. AC signals are complex (`C32`/`C64`).
+- **Windows.** For single-table binary files with an ascending scale (transient and AC), `scale_range` and `rows` binary-search the record index and decode only the window. Other files are scanned, and decoding stops once the window has passed.
+- **Threads.** `Threads::Auto` decodes binary input of 64 MB or more on several threads. It uses up to one thread per two selected columns, at most 8.
+- **Truncation.** By default, data that ends inside a table keeps its complete rows and logs a warning. `strict(true)` returns `Error::Truncated` instead.
 
-Read binary or ASCII SPICE3 raw data from memory.
-
-#### `convert_raw_to_hspice(input: &str, output: &str, version: PostVersion) -> Result<()>`
-
-Convert a SPICE3/ngspice binary or ASCII raw file to HSPICE. The output
-extension must match the analysis: `.trN` for transient, `.acN` for AC, and
-`.swN` for DC.
+## Streaming
 
 ```rust
-use hspice_core::{convert_raw_to_hspice, PostVersion};
+use hspice_core::StreamOptions;
 
-convert_raw_to_hspice("input.raw", "output.tr0", PostVersion::V9601)?;
-```
+let mut chunks = file.stream(&StreamOptions::new().signals(["v(out)"]).chunk_rows(100_000))?;
 
-#### `write_hspice(result: &WaveformResult, output: &str, version: PostVersion) -> Result<()>`
-
-Write the format-neutral `WaveformResult` as HSPICE. This is the extension
-point for waveform formats other than SPICE3 raw: parse them into a
-`WaveformResult`, then call `write_hspice`.
-
-```rust
-use hspice_core::{read_raw, write_hspice, PostVersion};
-
-let result = read_raw("transient.raw")?;
-write_hspice(&result, "output.tr0", PostVersion::V2001)?;
-```
-
-The writer supports transient, AC, and DC analyses. It validates the output
-extension, vector/table consistency, finite representable values, and HSPICE
-name constraints before creating the output file.
-
-#### `write_spice3_raw(result: &WaveformResult, output: &str) -> Result<()>`
-
-Write the first table of a `WaveformResult` as little-endian SPICE3 binary raw.
-Complex components are preserved; real vectors receive a zero imaginary part
-when the table contains any complex vector.
-
-### Deprecated Compatibility Functions
-
-`read_debug`, `read_raw_debug`, and `read_and_convert_debug` remain exported
-for source compatibility. Their debug arguments are ignored. Use the non-debug
-function and install a `tracing` subscriber in the calling application.
-
-### Streaming API
-
-#### `read_stream(path: &str) -> Result<HspiceStreamReader>`
-
-Stream large tr0 files in chunks.
-
-```rust
-use hspice_core::read_stream;
-
-for chunk in read_stream("large_file.tr0")? {
+// Iterator form
+for chunk in file.stream(&StreamOptions::new())? {
     let chunk = chunk?;
-    println!("Chunk {}: {:?}", chunk.chunk_index, chunk.time_range);
+    println!("table {} rows {}..{}", chunk.table(), chunk.first_row(), chunk.first_row() + chunk.len() as u64);
+}
+
+// Buffer-reusing form
+let mut chunk = chunks.empty_chunk();
+while chunks.next_into(&mut chunk)? {
+    let out = chunk.get("v(out)").unwrap();
+    let (t0, t1) = chunk.scale_range().unwrap();
 }
 ```
 
-#### `read_stream_chunked(path: &str, chunk_size: usize) -> Result<HspiceStreamReader>`
+Each chunk holds exactly `chunk_rows` rows, except the last chunk of each table. A chunk never spans two tables. Stream options accept the same selections as read options, except `threads`. See [STREAMING_API.md](../STREAMING_API.md).
 
-Control minimum points per chunk.
-
-#### `read_stream_signals(path: &str, signals: &[&str], chunk_size: usize) -> Result<HspiceStreamReader>`
-
-Filter to specific signals.
+## Writing and converting
 
 ```rust
-let signals = ["v(out"];
-let reader = hspice_core::read_stream_signals("file.tr0", &signals, 10000)?;
+use hspice_core::{convert, write_hspice, write_spice3, ConvertOptions, PostVersion};
+
+write_hspice(&waveform, "out.tr0", PostVersion::V9601)?;   // .trN / .acN / .swN must match the analysis
+write_spice3(&waveform, "out.raw")?;                       // one plot per table
+convert("big.tr0", "big.raw", &ConvertOptions::new())?;    // streams; memory does not depend on file size
+convert("in.raw", "out.tr0", &ConvertOptions::new().version(PostVersion::V2001))?;
 ```
 
-The scale vector is always included. `chunk_size` is a minimum target because
-the reader consumes complete HSPICE records. `HspiceStreamReader::metadata()`
-returns header metadata, and `reset()` restarts at the first data block.
+Writers stage output in `<path>.partial` and rename it on success. `write_hspice_to` and `write_spice3_to` accept any `io::Write`. The HSPICE writer reproduces the HSPICE reference files in `example/` byte for byte.
 
-## Data Types
+Build waveforms in memory with `Metadata::new(title, analysis, signals)`, then `Table::new(sweep, columns)`, then `Waveform::new(metadata, tables)`. The last step checks the invariants: one column per signal, equal lengths, a real scale, and sweep values when a sweep is named.
 
-### `WaveformResult`
-
-Main result structure.
+## Errors
 
 ```rust
-pub struct WaveformResult {
-    pub title: String,
-    pub date: String,
-    pub analysis: AnalysisType,
-    pub variables: Vec<Variable>,
-    pub sweep_param: Option<String>,
-    pub tables: Vec<DataTable>,
+use hspice_core::Error;
+
+match file.read(&options) {
+    Err(Error::SignalNotFound { name }) => eprintln!("no signal {name}"),
+    Err(Error::Truncated { table, complete_rows, .. }) => eprintln!("table {table} ends after {complete_rows} rows"),
+    Err(error) => eprintln!("{error}"),
+    Ok(waveform) => { /* ... */ }
 }
 ```
 
-**Methods:**
+| Variant | Meaning |
+|---|---|
+| `Io { path, source }` | The operating system reported a failure |
+| `UnknownFormat` | Neither HSPICE nor SPICE3 |
+| `InvalidHeader { field, detail }` | A header field is missing or malformed, including too few signal names |
+| `Truncated { offset, table, complete_rows }` | Data ends inside a table (strict mode only) |
+| `Corrupt { offset, detail }` | Record framing is inconsistent |
+| `Unsupported { feature }` | For example, multi-dimensional sweeps |
+| `SignalNotFound { name }` | No column matches |
+| `InvalidArgument { detail }` | For example, an out-of-range table or an inverted window |
+| `Inconsistent { detail }` | A waveform passed to a writer breaks an invariant |
 
-- `scale_name() -> &str`: Get scale variable name
-- `get(name: &str) -> Option<&VectorData>`: Get signal by name
-- `var_index(name: &str) -> Option<usize>`: Get variable index
-- `var_names() -> Vec<&str>`: Get all variable names
-- `len() -> usize`: Number of data points
-- `num_vars() -> usize`: Number of variables
-- `num_sweeps() -> usize`: Number of sweeps
-- `has_sweep() -> bool`: Check for sweep data
+## Logging
 
-### `AnalysisType`
-
-```rust
-pub enum AnalysisType {
-    Transient,
-    AC,
-    DC,
-    Operating,
-    Noise,
-    Unknown,
-}
-```
-
-### `PostVersion`
+The library logs through `tracing`. Recovered truncation, ignored plots, and record-count mismatches are logged at `warn`. Install a subscriber to see them:
 
 ```rust
-pub enum PostVersion {
-    V9601, // HSPICE 9601, f32 values
-    V2001, // HSPICE 2001, f64 values
-    V2013, // HSPICE 2013, f64 scale, f32 signals and sweep values
-}
+tracing_subscriber::fmt().with_env_filter("hspice_core=info").init();
 ```
-
-### `Variable`
-
-```rust
-pub struct Variable {
-    pub name: String,
-    pub var_type: VarType,
-}
-```
-
-### `VarType`
-
-```rust
-pub enum VarType {
-    Time,
-    Frequency,
-    Voltage,
-    Current,
-    Unknown,
-}
-```
-
-### `DataTable`
-
-```rust
-pub struct DataTable {
-    pub sweep_value: Option<f64>,
-    pub vectors: Vec<VectorData>,
-}
-```
-
-### `VectorData`
-
-```rust
-pub enum VectorData {
-    Real(Vec<f64>),
-    Complex(Vec<Complex64>),
-}
-```
-
-### `DataChunk` (Streaming)
-
-```rust
-pub struct DataChunk {
-    pub chunk_index: usize,
-    pub time_range: (f64, f64),
-    pub data: HashMap<String, VectorData>,
-    pub sweep_index: usize,
-    pub sweep_value: Option<f64>,
-}
-```
-
-`time_range` is the range of the scale vector; for AC and DC files it is a
-frequency or sweep range. Streaming covers every table of a parameter sweep; a
-chunk never spans two tables, and `sweep_index`/`sweep_value` identify its
-table. Signals excluded by `read_stream_signals` are not decoded.
-
-## Complete Example
-
-```rust
-use hspice_core::{read, VectorData};
-
-fn main() -> hspice_core::Result<()> {
-    let result = read("simulation.tr0")?;
-
-    println!("Title: {}", result.title);
-    println!("Date: {}", result.date);
-    println!("Analysis: {:?}", result.analysis);
-    println!("Scale: {}", result.scale_name());
-    println!("Variables: {}", result.num_vars());
-    println!("Points: {}", result.len());
-
-    // List variables
-    for var in &result.variables {
-        println!("  {}: {:?}", var.name, var.var_type);
-    }
-
-    // Access data
-    if let Some(VectorData::Real(time)) = result.get("TIME") {
-        println!("Time range: {:.3e} to {:.3e}",
-            time.first().unwrap(), time.last().unwrap());
-    }
-
-    // Check for sweep
-    if result.has_sweep() {
-        println!("Sweep: {:?}", result.sweep_param);
-        for table in &result.tables {
-            println!("  Value: {:?}", table.sweep_value);
-        }
-    }
-
-    Ok(())
-}
-```
-
-## Supported Formats
-
-| Format | Read | Write | Notes |
-| ------ | ---- | ----- | ----- |
-| HSPICE 9007/9601 binary | Yes | 9601 output | `f32`, `.trN` / `.acN` / `.swN` |
-| HSPICE 2001 binary | Yes | Yes | `f64`, `.trN` / `.acN` / `.swN` |
-| HSPICE 2013 binary | Yes | Yes | `f64` scale, `f32` signals |
-| HSPICE ASCII (`POST=2`) | Yes | No | 9601/2001 field widths |
-| SPICE3 raw binary | Yes | Yes | Little-endian `f64` |
-| SPICE3 raw ASCII | Yes | No | `Values:` input |

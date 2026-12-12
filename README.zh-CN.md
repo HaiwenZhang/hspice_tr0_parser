@@ -1,147 +1,144 @@
-# hspicetr0parser
+# hspice_tr0_parser
 
 [English](README.md) | **简体中文** | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
 [![Apache 2.0 License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python 3.12–3.14](https://img.shields.io/badge/Python-3.12%20%7C%203.13%20%7C%203.14-green.svg)](https://www.python.org/)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-green.svg)](https://www.python.org/)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![C API](https://img.shields.io/badge/C_API-Available-blue.svg)](docs/api/c_cpp.md)
 [![Go](https://img.shields.io/badge/Go-CGO-00ADD8.svg)](docs/api/golang.md)
 [![Java](https://img.shields.io/badge/Java-JNA-red.svg)](docs/api/java.md)
 [![WASM](https://img.shields.io/badge/WASM-Browser-purple.svg)](docs/api/wasm.md)
 
-高性能的 HSPICE 二进制文件与 SPICE3 raw 文件解析器，提供 **Python**、**Rust**、**C/C++**、**Go**、**Java**、**WebAssembly** API，以及独立的**命令行工具**。
+高性能的 HSPICE 与 SPICE3/ngspice 波形文件读写库。提供 **Python**、**Rust**、**C/C++**、**Go**、**Java**、**WebAssembly** 接口，以及独立的**命令行工具**。
 
-## 功能特性
+> **2.0 是不兼容升级。**迁移方法见 [docs/MIGRATION_2.md](docs/MIGRATION_2.md)。
 
-- 🚀 **高性能**：基于 Rust 的内存映射 I/O
-- 📦 **多语言**：同一套代码提供 Python、Rust、C/C++、Go、Java 和 WASM 接口
-- 🛠️ **独立 CLI**：单个原生可执行文件，无需 Python 运行时
-- 🔄 **格式转换**：HSPICE 与 SPICE3/ngspice `.raw` 之间双向转换
-- 📊 **流式读取**：以极低内存处理 GB 级文件
-- 📑 **CSV 导出**：一次性导出，便于后续分析
-- 🖥️ **跨平台**：Linux、macOS、Windows、浏览器
+## 特性
+
+- **快**：按列分块解码，支持多线程，后台线程预读。1.9 GB 的文件在缓存中只要 0.2 秒读完，20.6 GB 的文件可以跑满磁盘带宽流式读取。
+- **省内存**：保持文件原有精度（9601 文件为 `float32`）；流式读取的内存只取决于块大小；数组交给 NumPy 时不复制。
+- **按需读取**：可以只读部分信号、一个时间窗、部分行或一个 sweep 点。时间窗通过记录索引直接定位，不扫描整个文件。
+- **统一入口**：根据文件内容自动识别 HSPICE 二进制（9601/2001/2013）、HSPICE ASCII（`POST=2`）和 SPICE3 raw（二进制/ASCII，可含多个 plot）。
+- **流式格式转换**：HSPICE 与 SPICE3 raw 之间双向转换；HSPICE 写出结果和 HSPICE 自身输出逐字节一致。
+- **明确的错误**：各语言都有分类错误。数据被截断时默认保留完整的行，严格模式下直接报错。
 
 ## 支持的格式
 
-| 格式        | 类型           | 扩展名           |
-| ----------- | -------------- | ---------------- |
-| HSPICE 9601 | 二进制 float32 | .tr0, .ac0, .sw0 |
-| HSPICE 2001 | 二进制 float64 | .tr0, .ac0, .sw0 |
-| HSPICE 2013 | 二进制，自变量 float64、信号 float32 | .tr0, .ac0, .sw0 |
-| HSPICE ASCII（`POST=2`） | 定宽文本（只读） | .tr0, .ac0, .sw0 |
-| SPICE3 Raw  | 二进制/ASCII   | .raw             |
+| 格式 | 数值 | 扩展名 |
+|---|---|---|
+| HSPICE 9601 | `f32` | `.trN`、`.acN`、`.swN` |
+| HSPICE 2001 | `f64` | `.trN`、`.acN`、`.swN` |
+| HSPICE 2013 | 自变量 `f64`，信号 `f32` | `.trN`、`.acN`、`.swN` |
+| HSPICE ASCII（`POST=2`） | 文本（只读） | `.trN`、`.acN`、`.swN` |
+| SPICE3 / ngspice raw | 二进制或 ASCII，实数或复数 | `.raw` |
 
-## API 文档
+## 快速上手
 
-| 语言       | 文档                                     |
-| ---------- | ---------------------------------------- |
-| **Python** | [docs/api/python.md](docs/api/python.md) |
-| **Rust**   | [docs/api/rust.md](docs/api/rust.md)     |
-| **C/C++**  | [docs/api/c_cpp.md](docs/api/c_cpp.md)   |
-| **Go**     | [docs/api/golang.md](docs/api/golang.md) |
-| **Java**   | [docs/api/java.md](docs/api/java.md)     |
-| **WASM**   | [docs/api/wasm.md](docs/api/wasm.md)     |
+**Python**
 
-## 发布下载
+```python
+import hspice_tr0_parser as hs
 
-推送 `v*` 标签会构建一个 GitHub Release，包含：
+f = hs.open("sim.tr0")                          # 只读头部
+print(f.analysis, f.signal_names)
+vout = f["v(out)"]                              # NumPy 数组
+wf = f.read(signals=["v(out)"], t0=1e-9, t1=2e-9)
+for chunk in f.stream(chunk_rows=100_000):      # 内存占用固定
+    chunk.scale, chunk["v(out)"]
+hs.convert("sim.tr0", "sim.raw")
+```
 
-- 兼容 Python 3.12、3.13、3.14 的 Python `cp312-abi3` wheel（Linux、macOS、Windows），以及源码包。
-- 独立 CLI 压缩包：Linux x86_64/aarch64、macOS Intel/Apple Silicon、Windows x86_64。
-- 上述原生平台的 C ABI 静态/动态库及 `hspice_tr0_parser.h`。Go 通过 CGO 使用这些库。
-- 兼容 npm 的 WASM 包，以及 Java/JNA 封装 JAR 和 Maven POM。
-- 所有附件的 `SHA256SUMS`。
+**Rust**
 
-GitHub 还会自动提供仓库源码压缩包。产物矩阵与发布流程见
-[docs/RELEASING.md](docs/RELEASING.md)。
+```rust
+use hspice_core::{ReadOptions, WaveformFile};
 
-## 命令行工具
+let file = WaveformFile::open("sim.tr0")?;
+let waveform = file.read(&ReadOptions::new().signals(["v(out)"]).scale_range(1e-9..=2e-9))?;
+let vout = waveform.get("v(out)").unwrap().to_f64();
+```
 
-`hspice-cli` 以子命令形式对应 Python API，无需任何运行时即可使用。GitHub Releases
-提供 Linux / macOS / Windows 预编译程序；也可以从源码构建：
+**命令行**
 
 ```bash
-cargo build -p hspice-cli --release
-./target/release/hspice-cli --help
+hspice-cli info sim.tr0
+hspice-cli read sim.tr0 -s "v(out)" --t0 1e-9 --t1 2e-9 --values > vout.csv
+hspice-cli convert sim.tr0 sim.raw
 ```
 
-| 子命令              | 说明                                                                |
-| ------------------- | ------------------------------------------------------------------- |
-| `info <FILE>`       | 只打印文件头（速度快，不读取数据）                                  |
-| `read <FILE>`       | 读取 HSPICE 文件；`--json` 输出结构化数据，`--signal NAME` 导出单个信号 |
-| `read-raw <FILE>`   | 读取 SPICE3 raw 文件（自动识别二进制 / ASCII）                      |
-| `convert <IN> <OUT>` | HSPICE ↔ SPICE3 raw 互转；输出 HSPICE 时用 `--post-version 9601\|2001\|2013` |
-| `stream <FILE>`     | 以 JSON Lines 流式输出数据块（`--chunk-size`、`--signal`）          |
-| `export <FILE>`     | 导出为 CSV（`--output`、`--format auto\|hspice\|raw`、`--signal`、`--delimiter`） |
+## 文档
 
-全局选项：`--log-level trace|debug|info|warn|error`（默认 `warn`）。
+| 主题 | 链接 |
+|---|---|
+| Python | [docs/api/python.md](docs/api/python.md) |
+| Rust | [docs/api/rust.md](docs/api/rust.md) |
+| C / C++ | [docs/api/c_cpp.md](docs/api/c_cpp.md) |
+| Go | [docs/api/golang.md](docs/api/golang.md) |
+| Java | [docs/api/java.md](docs/api/java.md) |
+| WebAssembly | [docs/api/wasm.md](docs/api/wasm.md) |
+| 命令行 | [docs/CLI.md](docs/CLI.md) |
+| 流式读取 | [docs/STREAMING_API.md](docs/STREAMING_API.md) |
+| 从 1.x 迁移 | [docs/MIGRATION_2.md](docs/MIGRATION_2.md) |
+| 架构 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| 文件格式 | [HSPICE](docs/HSPICE_TR0_FORMAT.md)、[SPICE3 raw](docs/SPICE3_RAW_FORMAT.md) |
+| 性能优化 | [docs/PERFORMANCE_PLAN.md](docs/PERFORMANCE_PLAN.md) |
 
-示例：
+## 性能
 
-```bash
-hspice-cli info simulation.tr0
-hspice-cli read simulation.tr0 --json | jq .num_points
-hspice-cli convert simulation.tr0 simulation.raw
-hspice-cli convert simulation.raw simulation.tr0
-hspice-cli convert simulation.raw simulation.tr0 --post-version 2001
-hspice-cli export simulation.tr0 --signal TIME --signal "v(out" -o out.csv
-hspice-cli stream huge.tr0 --chunk-size 50000 | process_each_chunk.py
-```
+测试机器为 Apple M4、16 GB 内存，文件均为 HSPICE 9601 瞬态分析结果。时间为墙钟时间，内存为峰值占用。
 
-瞬态分析输出用 `.tr0`，AC 用 `.ac0`，DC 用 `.sw0`。默认版本为 `9601`，因为它兼容的
-WaveView 版本最广；`2001` 保留双精度；`2013` 自变量用双精度、信号用单精度。写入器复现了
-`example/` 中文件的定宽文件头与记录结构；往返测试可逐字节还原 9601 TR0、2001 TR0、
-9601 AC0 和 9601 SW0 参考文件。
+| 任务 | 1.x | 2.0 |
+|---|---|---|
+| 读取 1.9 GB 文件全部数据（已缓存） | 2.13 s，3.8 GB | **0.21 s**，1.9 GB |
+| 流式读取 1.9 GB 文件全部数据（已缓存） | 2.04 s，111 MB | **0.31 s**，90 MB |
+| 流式读取 20.6 GB 文件全部数据（未缓存） | 46.6 s，RSS 7.9 GB | **8.7 s**，RSS 78 MB |
+| 读取 20.6 GB 文件中的一个信号（未缓存） | 31.5 s，RSS 7.9 GB | **8.7 s**，1.0 GB |
+| 读取 20.6 GB 文件中 1% 的时间窗 | 全文件扫描 | **0.19 s** |
 
-## 项目结构
+可用 `scripts/bench.sh FILE` 复现。
 
-```
-hspice_tr0_parser/
-├── Cargo.toml               # Workspace 定义
-├── pyproject.toml           # Python 包配置
-├── hspice_tr0_parser.py     # Python 封装
-├── crates/
-│   ├── hspice-core/         # 纯 Rust 库
-│   ├── hspice-python/       # Python 绑定（PyO3）
-│   ├── hspice-ffi/          # C FFI 绑定
-│   ├── hspice-wasm/         # WebAssembly 绑定
-│   └── hspice-cli/          # 独立命令行工具
-├── include/                  # C 头文件
-├── docs/                     # 文档
-│   ├── ARCHITECTURE.md
-│   └── api/
-├── tests/                    # Python 集成测试
-└── example/                  # HSPICE 示例文件
-```
+## 下载
+
+每个 `v*` GitHub Release 包含：
+
+- Python `cp312-abi3` wheel（CPython 3.12 及以上），覆盖 Linux、macOS、Windows，另有 sdist。
+- `hspice-cli` 压缩包：Linux x86_64/aarch64、macOS Intel/Apple Silicon、Windows x86_64。
+- 相同平台的 C 库和 `hspice_tr0_parser.h`（Go 和 Java 也使用它们）。
+- 兼容 npm 的 WASM 包，以及 Java/JNA JAR。
+- `SHA256SUMS`。
+
+详见 [docs/RELEASING.md](docs/RELEASING.md)。
 
 ## 构建
 
 ```bash
-# 构建所有 Rust crate
-cargo build --release
+cargo build --release                          # 所有 crate
+maturin develop --release                      # 把 Python 包安装到当前虚拟环境
+cargo build -p hspice-cli --release            # 命令行工具
+cargo build -p hspice-ffi --release            # C 库
+cd crates/hspice-wasm && wasm-pack build --target web --release
 
-# 构建 Python 扩展
-maturin develop --release
-
-# 构建 C 静态库
-cargo build -p hspice-ffi --release
-
-# 构建独立 CLI
-cargo build -p hspice-cli --release
-
-# 构建 WASM（需要 wasm-pack）
-cd crates/hspice-wasm && wasm-pack build --target web
-
-# 运行测试
-cargo test -p hspice-core
-pytest tests/ -v
+cargo test --workspace && python -m pytest tests
 ```
 
-## 架构
+## 目录结构
 
-多 crate workspace 的设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+```text
+crates/hspice-core     Rust 核心库：格式、解码、I/O、写出
+crates/hspice-python   Python 绑定（import hspice_tr0_parser）
+crates/hspice-ffi      C ABI
+crates/hspice-wasm     WebAssembly 绑定
+crates/hspice-cli      命令行工具
+crates/hspice-bench    基准测试程序（不发布）
+python/                Python 包源码和类型存根
+include/               C 头文件
+java/                  Java/JNA 封装
+docs/                  文档
+tests/                 Python 测试
+example/               HSPICE 示例文件和参考数据
+```
 
 ## 许可证
 
-Apache License 2.0，详见 [LICENSE](LICENSE) 文件。
+Apache License 2.0，见 [LICENSE](LICENSE)。

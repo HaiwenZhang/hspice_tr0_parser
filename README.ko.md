@@ -1,147 +1,144 @@
-# hspicetr0parser
+# hspice_tr0_parser
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md) | **한국어**
 
 [![Apache 2.0 License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python 3.12–3.14](https://img.shields.io/badge/Python-3.12%20%7C%203.13%20%7C%203.14-green.svg)](https://www.python.org/)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-green.svg)](https://www.python.org/)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![C API](https://img.shields.io/badge/C_API-Available-blue.svg)](docs/api/c_cpp.md)
 [![Go](https://img.shields.io/badge/Go-CGO-00ADD8.svg)](docs/api/golang.md)
 [![Java](https://img.shields.io/badge/Java-JNA-red.svg)](docs/api/java.md)
 [![WASM](https://img.shields.io/badge/WASM-Browser-purple.svg)](docs/api/wasm.md)
 
-HSPICE 바이너리 파일과 SPICE3 raw 파일을 읽는 고성능 파서입니다. **Python**, **Rust**, **C/C++**, **Go**, **Java**, **WebAssembly** API와 독립 실행형 **명령줄 도구**를 제공합니다.
+HSPICE와 SPICE3/ngspice 파형 파일을 빠르게 읽고 쓰는 라이브러리입니다. **Python**, **Rust**, **C/C++**, **Go**, **Java**, **WebAssembly** API와 독립 실행형 **명령줄 도구**를 제공합니다.
 
-## 주요 기능
+> **2.0은 호환되지 않는 변경을 포함합니다.** 마이그레이션 방법은 [docs/MIGRATION_2.md](docs/MIGRATION_2.md)를 참고하세요.
 
-- 🚀 **고성능**: Rust 기반 메모리 매핑 I/O
-- 📦 **다중 언어**: 하나의 코드베이스로 Python, Rust, C/C++, Go, Java, WASM 지원
-- 🛠️ **독립 실행형 CLI**: 네이티브 실행 파일 하나로 동작하며 Python 런타임이 필요 없음
-- 🔄 **형식 변환**: HSPICE와 SPICE3/ngspice `.raw` 간 양방향 변환
-- 📊 **스트리밍**: GB 단위 파일을 최소한의 메모리로 처리
-- 📑 **CSV 내보내기**: 후속 분석을 위한 일괄 내보내기
-- 🖥️ **크로스 플랫폼**: Linux, macOS, Windows, 브라우저
+## 특징
+
+- **빠름**: 열 단위 블록 디코딩, 멀티스레드 읽기, 백그라운드 미리 읽기 스레드. 캐시에 있는 1.9 GB 파일을 0.2초에 읽고, 20.6 GB 파일은 디스크 대역폭 그대로 스트리밍합니다.
+- **적은 메모리**: 파일 본래의 정밀도를 유지합니다(9601 파일은 `float32`). 스트리밍 메모리는 청크 크기로만 정해지고, NumPy에는 복사 없이 넘깁니다.
+- **필요한 부분만 읽기**: 일부 신호, 시간 구간, 행 범위, sweep 지점 하나만 읽을 수 있습니다. 시간 구간은 파일을 훑지 않고 레코드 인덱스로 바로 찾습니다.
+- **하나의 진입점**: HSPICE 바이너리(9601/2001/2013), HSPICE ASCII(`POST=2`), SPICE3 raw(바이너리/ASCII, 여러 plot)를 내용으로 자동 판별합니다.
+- **스트리밍 형식 변환**: HSPICE와 SPICE3 raw를 양방향으로 변환합니다. HSPICE 출력은 HSPICE 자체 출력과 바이트 단위로 같습니다.
+- **명확한 오류**: 모든 언어에서 유형이 구분된 오류를 반환합니다. 잘린 데이터는 완전한 행만 남기고, strict 모드에서는 오류로 처리합니다.
 
 ## 지원 형식
 
-| 형식        | 유형           | 확장자           |
-| ----------- | -------------- | ---------------- |
-| HSPICE 9601 | 바이너리 float32 | .tr0, .ac0, .sw0 |
-| HSPICE 2001 | 바이너리 float64 | .tr0, .ac0, .sw0 |
-| HSPICE 2013 | 바이너리 (독립 변수 float64, 신호 float32) | .tr0, .ac0, .sw0 |
-| HSPICE ASCII (`POST=2`) | 고정 폭 텍스트 (읽기 전용) | .tr0, .ac0, .sw0 |
-| SPICE3 Raw  | 바이너리/ASCII | .raw             |
+| 형식 | 값 | 확장자 |
+|---|---|---|
+| HSPICE 9601 | `f32` | `.trN`, `.acN`, `.swN` |
+| HSPICE 2001 | `f64` | `.trN`, `.acN`, `.swN` |
+| HSPICE 2013 | 스케일 `f64`, 신호 `f32` | `.trN`, `.acN`, `.swN` |
+| HSPICE ASCII(`POST=2`) | 텍스트(읽기 전용) | `.trN`, `.acN`, `.swN` |
+| SPICE3 / ngspice raw | 바이너리 또는 ASCII, 실수 또는 복소수 | `.raw` |
 
-## API 문서
+## 빠른 시작
 
-| 언어       | 문서                                     |
-| ---------- | ---------------------------------------- |
-| **Python** | [docs/api/python.md](docs/api/python.md) |
-| **Rust**   | [docs/api/rust.md](docs/api/rust.md)     |
-| **C/C++**  | [docs/api/c_cpp.md](docs/api/c_cpp.md)   |
-| **Go**     | [docs/api/golang.md](docs/api/golang.md) |
-| **Java**   | [docs/api/java.md](docs/api/java.md)     |
-| **WASM**   | [docs/api/wasm.md](docs/api/wasm.md)     |
+**Python**
 
-## 릴리스 다운로드
+```python
+import hspice_tr0_parser as hs
 
-`v*` 태그를 푸시하면 다음을 포함하는 GitHub Release가 하나 빌드됩니다.
+f = hs.open("sim.tr0")                          # 헤더만 읽음
+print(f.analysis, f.signal_names)
+vout = f["v(out)"]                              # NumPy 배열
+wf = f.read(signals=["v(out)"], t0=1e-9, t1=2e-9)
+for chunk in f.stream(chunk_rows=100_000):      # 메모리 사용량 일정
+    chunk.scale, chunk["v(out)"]
+hs.convert("sim.tr0", "sim.raw")
+```
 
-- Python 3.12, 3.13, 3.14와 호환되는 Python `cp312-abi3` wheel(Linux, macOS, Windows) 및 소스 배포판.
-- 독립 실행형 CLI 압축 파일: Linux x86_64/aarch64, macOS Intel/Apple Silicon, Windows x86_64.
-- 같은 네이티브 플랫폼용 C ABI 정적/동적 라이브러리와 `hspice_tr0_parser.h`. Go에서는 CGO를 통해 사용합니다.
-- npm 호환 WASM 패키지, Java/JNA 래퍼 JAR 및 Maven POM.
-- 모든 첨부 파일의 `SHA256SUMS`.
+**Rust**
 
-저장소 소스 압축 파일은 GitHub에서 자동으로 제공합니다. 산출물 목록과 릴리스 절차는
-[docs/RELEASING.md](docs/RELEASING.md)를 참고하세요.
+```rust
+use hspice_core::{ReadOptions, WaveformFile};
 
-## 명령줄 도구
+let file = WaveformFile::open("sim.tr0")?;
+let waveform = file.read(&ReadOptions::new().signals(["v(out)"]).scale_range(1e-9..=2e-9))?;
+let vout = waveform.get("v(out)").unwrap().to_f64();
+```
 
-`hspice-cli`는 Python API를 하위 명령으로 제공하므로 런타임 없이 사용할 수 있습니다.
-Linux / macOS / Windows용 사전 빌드 바이너리는 GitHub Releases에 있으며, 소스에서 빌드할 수도 있습니다.
+**명령줄**
 
 ```bash
-cargo build -p hspice-cli --release
-./target/release/hspice-cli --help
+hspice-cli info sim.tr0
+hspice-cli read sim.tr0 -s "v(out)" --t0 1e-9 --t1 2e-9 --values > vout.csv
+hspice-cli convert sim.tr0 sim.raw
 ```
 
-| 하위 명령           | 설명                                                                |
-| ------------------- | ------------------------------------------------------------------- |
-| `info <FILE>`       | 파일 헤더만 출력 (빠름, 데이터를 읽지 않음)                         |
-| `read <FILE>`       | HSPICE 파일 읽기. `--json`은 구조화된 출력, `--signal NAME`은 신호 하나 출력 |
-| `read-raw <FILE>`   | SPICE3 raw 파일 읽기 (바이너리 / ASCII 자동 감지)                   |
-| `convert <IN> <OUT>` | HSPICE ↔ SPICE3 raw 변환. HSPICE 출력 시 `--post-version 9601\|2001\|2013` |
-| `stream <FILE>`     | 청크를 JSON Lines로 스트리밍 출력 (`--chunk-size`, `--signal`)      |
-| `export <FILE>`     | CSV로 내보내기 (`--output`, `--format auto\|hspice\|raw`, `--signal`, `--delimiter`) |
+## 문서
 
-전역 옵션: `--log-level trace|debug|info|warn|error` (기본값 `warn`).
+| 주제 | 링크 |
+|---|---|
+| Python | [docs/api/python.md](docs/api/python.md) |
+| Rust | [docs/api/rust.md](docs/api/rust.md) |
+| C / C++ | [docs/api/c_cpp.md](docs/api/c_cpp.md) |
+| Go | [docs/api/golang.md](docs/api/golang.md) |
+| Java | [docs/api/java.md](docs/api/java.md) |
+| WebAssembly | [docs/api/wasm.md](docs/api/wasm.md) |
+| 명령줄 | [docs/CLI.md](docs/CLI.md) |
+| 스트리밍 | [docs/STREAMING_API.md](docs/STREAMING_API.md) |
+| 1.x에서 마이그레이션 | [docs/MIGRATION_2.md](docs/MIGRATION_2.md) |
+| 아키텍처 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| 파일 형식 | [HSPICE](docs/HSPICE_TR0_FORMAT.md), [SPICE3 raw](docs/SPICE3_RAW_FORMAT.md) |
+| 성능 개선 | [docs/PERFORMANCE_PLAN.md](docs/PERFORMANCE_PLAN.md) |
 
-예시:
+## 성능
 
-```bash
-hspice-cli info simulation.tr0
-hspice-cli read simulation.tr0 --json | jq .num_points
-hspice-cli convert simulation.tr0 simulation.raw
-hspice-cli convert simulation.raw simulation.tr0
-hspice-cli convert simulation.raw simulation.tr0 --post-version 2001
-hspice-cli export simulation.tr0 --signal TIME --signal "v(out" -o out.csv
-hspice-cli stream huge.tr0 --chunk-size 50000 | process_each_chunk.py
-```
+측정 환경은 Apple M4, 메모리 16 GB입니다. 파일은 모두 HSPICE 9601 과도 해석 결과입니다. 시간은 실제 경과 시간, 메모리는 최대 사용량입니다.
 
-과도 해석 출력에는 `.tr0`, AC에는 `.ac0`, DC에는 `.sw0`을 사용합니다. 기본 버전인 `9601`은 가장
-많은 WaveView 버전과 호환됩니다. `2001`은 배정밀도를 유지하고, `2013`은 독립 변수를 배정밀도로, 신호를
-단정밀도로 저장합니다. 라이터는 `example/`의 파일과 동일한 고정 폭 헤더와 레코드 구조를 재현하며,
-왕복 테스트에서 9601 TR0, 2001 TR0, 9601 AC0, 9601 SW0 참조 파일을 바이트 단위로 재현합니다.
+| 작업 | 1.x | 2.0 |
+|---|---|---|
+| 1.9 GB 파일 전체 읽기(캐시됨) | 2.13 s, 3.8 GB | **0.21 s**, 1.9 GB |
+| 1.9 GB 파일 전체 스트리밍(캐시됨) | 2.04 s, 111 MB | **0.31 s**, 90 MB |
+| 20.6 GB 파일 전체 스트리밍(캐시 안 됨) | 46.6 s, RSS 7.9 GB | **8.7 s**, RSS 78 MB |
+| 20.6 GB 파일에서 신호 하나 읽기(캐시 안 됨) | 31.5 s, RSS 7.9 GB | **8.7 s**, 1.0 GB |
+| 20.6 GB 파일에서 1% 시간 구간 읽기 | 전체 스캔 | **0.19 s** |
 
-## 프로젝트 구조
+`scripts/bench.sh FILE`로 재현할 수 있습니다.
 
-```
-hspice_tr0_parser/
-├── Cargo.toml               # Workspace 정의
-├── pyproject.toml           # Python 패키지 설정
-├── hspice_tr0_parser.py     # Python 래퍼
-├── crates/
-│   ├── hspice-core/         # 순수 Rust 라이브러리
-│   ├── hspice-python/       # Python 바인딩 (PyO3)
-│   ├── hspice-ffi/          # C FFI 바인딩
-│   ├── hspice-wasm/         # WebAssembly 바인딩
-│   └── hspice-cli/          # 독립 실행형 명령줄 도구
-├── include/                  # C 헤더 파일
-├── docs/                     # 문서
-│   ├── ARCHITECTURE.md
-│   └── api/
-├── tests/                    # Python 통합 테스트
-└── example/                  # HSPICE 예제 파일
-```
+## 다운로드
+
+각 `v*` GitHub Release에는 다음이 포함됩니다.
+
+- Python `cp312-abi3` wheel(CPython 3.12 이상). Linux, macOS, Windows용과 sdist.
+- `hspice-cli` 압축 파일. Linux x86_64/aarch64, macOS Intel/Apple Silicon, Windows x86_64.
+- 같은 플랫폼용 C 라이브러리와 `hspice_tr0_parser.h`(Go와 Java도 사용).
+- npm 호환 WASM 패키지와 Java/JNA JAR.
+- `SHA256SUMS`.
+
+자세한 내용은 [docs/RELEASING.md](docs/RELEASING.md)를 참고하세요.
 
 ## 빌드
 
 ```bash
-# 모든 Rust crate 빌드
-cargo build --release
+cargo build --release                          # 모든 crate
+maturin develop --release                      # Python 패키지를 현재 venv에 설치
+cargo build -p hspice-cli --release            # 명령줄 도구
+cargo build -p hspice-ffi --release            # C 라이브러리
+cd crates/hspice-wasm && wasm-pack build --target web --release
 
-# Python 확장 모듈 빌드
-maturin develop --release
-
-# C 정적 라이브러리 빌드
-cargo build -p hspice-ffi --release
-
-# 독립 실행형 CLI 빌드
-cargo build -p hspice-cli --release
-
-# WASM 빌드 (wasm-pack 필요)
-cd crates/hspice-wasm && wasm-pack build --target web
-
-# 테스트 실행
-cargo test -p hspice-core
-pytest tests/ -v
+cargo test --workspace && python -m pytest tests
 ```
 
-## 아키텍처
+## 디렉터리 구조
 
-다중 crate workspace 설계는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)를 참고하세요.
+```text
+crates/hspice-core     Rust 핵심 라이브러리: 형식, 디코딩, I/O, 쓰기
+crates/hspice-python   Python 바인딩(import hspice_tr0_parser)
+crates/hspice-ffi      C ABI
+crates/hspice-wasm     WebAssembly 바인딩
+crates/hspice-cli      명령줄 도구
+crates/hspice-bench    벤치마크 프로그램(배포하지 않음)
+python/                Python 패키지 소스와 타입 스텁
+include/               C 헤더
+java/                  Java/JNA 래퍼
+docs/                  문서
+tests/                 Python 테스트
+example/               HSPICE 예제 파일과 참조 데이터
+```
 
 ## 라이선스
 
-Apache License 2.0. 자세한 내용은 [LICENSE](LICENSE) 파일을 참고하세요.
+Apache License 2.0. [LICENSE](LICENSE)를 참고하세요.

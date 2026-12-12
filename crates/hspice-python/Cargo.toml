@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Python bindings for HSPICE binary file parser"
 
 [lib]
-name = "hspicetr0parser"
+name = "_core"
 crate-type = ["cdylib"]
 
 [dependencies]
@@ -16,3 +16,6 @@ pyo3.workspace = true
 numpy.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

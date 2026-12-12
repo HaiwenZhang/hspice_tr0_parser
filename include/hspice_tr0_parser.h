@@ -1,330 +1,198 @@
 /**
- * Waveform Parser - C API Header
+ * hspice_tr0_parser 2.0 - C API
  *
- * High-performance library for reading HSPICE binary waveform files.
+ * Reads HSPICE binary/ASCII post files (.trN, .acN, .swN) and SPICE3/ngspice
+ * raw files, and converts between them.
  *
- * Usage:
- *   1. Link with libhspicetr0parser.a (static) or libhspicetr0parser.so
- * (dynamic)
- *   2. Include this header
- *   3. (Optional) Call waveform_init_logging() to enable logging
- *   4. Call waveform_read() to parse a file
- *   5. Use accessor functions to retrieve data
- *   6. Call waveform_free() when done
+ * Link with libhspicetr0parser (static or shared).
  *
- * Example:
- *   // Optional: enable info-level logging
- *   waveform_init_logging("info");
+ * Conventions
+ *   - Every fallible function returns hspice_status. On failure,
+ *     hspice_last_error() describes the error on the calling thread.
+ *   - Column 0 is the scale (time, frequency, or swept variable); signals
+ *     follow. Column ids are size_t, row numbers and counts uint64_t.
+ *   - Callers own the buffers that receive values. When a buffer is too
+ *     small, HSPICE_ERR_BUFFER is returned and *written holds the size needed.
+ *   - Strings returned by accessors stay valid until the handle is closed.
  *
- *   CWaveformResult* result = waveform_read("simulation.tr0", 0);
- *   if (result) {
- *       printf("Title: %s\n", waveform_get_title(result));
- *       printf("Variables: %d\n", waveform_get_var_count(result));
- *       printf("Points: %d\n", waveform_get_point_count(result));
+ * Example
  *
- *       // Get signal data
- *       int len = waveform_get_data_length(result, 0, 0);
- *       double* data = malloc(len * sizeof(double));
- *       waveform_get_real_data(result, 0, 0, data, len);
- *
- *       waveform_free(result);
+ *   hspice_file* file;
+ *   if (hspice_open("sim.tr0", &file) != HSPICE_OK) {
+ *       fprintf(stderr, "%s\n", hspice_last_error());
+ *       return 1;
  *   }
+ *   size_t id;
+ *   uint64_t rows, written;
+ *   hspice_resolve(file, "v(out)", &id);
+ *   hspice_row_count(file, 0, &rows);
+ *   double* values = malloc(rows * sizeof(double));
+ *   hspice_read_f64(file, 0, id, 0, UINT64_MAX, values, rows, &written);
+ *   free(values);
+ *   hspice_close(file);
  */
 
-#ifndef WAVEFORM_PARSER_H
-#define WAVEFORM_PARSER_H
+#ifndef HSPICE_TR0_PARSER_H
+#define HSPICE_TR0_PARSER_H
+
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* ============================================================================
- * Opaque Types
- * ============================================================================
- */
+/* ========================================================================== */
+/* Status and errors                                                          */
+/* ========================================================================== */
 
-/** Opaque handle to waveform result */
-typedef struct CWaveformResult CWaveformResult;
+typedef enum hspice_status {
+    HSPICE_OK = 0,
+    HSPICE_ERR_IO = 1,        /* the file could not be read or written */
+    HSPICE_ERR_FORMAT = 2,    /* not a valid waveform, or not representable */
+    HSPICE_ERR_TRUNCATED = 3, /* data ends inside a table (strict reads) */
+    HSPICE_ERR_NOT_FOUND = 4, /* no signal matches the name */
+    HSPICE_ERR_ARG = 5,       /* null, out-of-range, or wrong-kind argument */
+    HSPICE_ERR_BUFFER = 6,    /* buffer too small; *written holds the size needed */
+    HSPICE_ERR_INTERNAL = 7   /* internal error (a bug) */
+} hspice_status;
 
-/** Opaque handle to streaming reader */
-typedef struct CWaveformStream CWaveformStream;
+/** Description of the last failure on this thread; never NULL. */
+const char* hspice_last_error(void);
 
-/* ============================================================================
- * Analysis and Variable Types
- * ============================================================================
- */
+/** Library version, for example "2.0.0". */
+const char* hspice_version(void);
 
-/** Analysis type constants */
-#define WAVEFORM_ANALYSIS_TRANSIENT 0
-#define WAVEFORM_ANALYSIS_AC 1
-#define WAVEFORM_ANALYSIS_DC 2
-#define WAVEFORM_ANALYSIS_OPERATING 3
-#define WAVEFORM_ANALYSIS_NOISE 4
-#define WAVEFORM_ANALYSIS_UNKNOWN -1
+/** Sends diagnostics to stderr at level "trace" ... "error" (first call only). */
+hspice_status hspice_init_logging(const char* level);
 
-/** Variable type constants */
-#define WAVEFORM_VAR_TIME 0
-#define WAVEFORM_VAR_FREQUENCY 1
-#define WAVEFORM_VAR_VOLTAGE 2
-#define WAVEFORM_VAR_CURRENT 3
-#define WAVEFORM_VAR_UNKNOWN -1
+/* ========================================================================== */
+/* Files                                                                      */
+/* ========================================================================== */
 
-/* ============================================================================
- * Logging Initialization
- * ============================================================================
- */
+typedef struct hspice_file hspice_file;
 
-/**
- * Initialize the logging subsystem.
- *
- * Call this once at application startup before using other functions.
- * If not called, logging is disabled (only errors to stderr).
- *
- * @param level Log level string: "trace", "debug", "info", "warn", "error"
- * @return      0 on success, -1 if level string is null or invalid
- *
- * @note Can only be called once; subsequent calls have no effect.
- *
- * Example:
- *   waveform_init_logging("info");  // Enable info-level logging
- *   waveform_init_logging("debug"); // Enable debug-level logging
- */
-int waveform_init_logging(const char *level);
+/** Opens a file, reading only its header. Close with hspice_close. */
+hspice_status hspice_open(const char* path, hspice_file** out);
 
-/** Legacy alias for waveform_init_logging */
-int hspice_init_logging(const char *level);
+/** Parses waveform data held in memory (the bytes are copied). */
+hspice_status hspice_open_bytes(const uint8_t* data, size_t len, hspice_file** out);
 
-/* ============================================================================
- * Result Creation and Destruction
- * ============================================================================
- */
+/** Closes a file; NULL is ignored. Streams opened from it stay usable. */
+void hspice_close(hspice_file* file);
 
-/**
- * Read a waveform file.
- *
- * @param filename Path to the waveform file (.tr0, .ac0, .sw0)
- * @param debug    Debug level (DEPRECATED: ignored, use waveform_init_logging)
- * @return         Pointer to result on success, NULL on error
- *
- * @note The caller must free the result using waveform_free().
- * @note The debug parameter is deprecated and ignored since v1.4.0.
- *       Use waveform_init_logging() instead.
- */
-CWaveformResult *waveform_read(const char *filename, int debug);
+const char* hspice_title(const hspice_file* file);
+const char* hspice_date(const hspice_file* file);
+/** "transient", "ac", "dc", "op", "noise", or "unknown". */
+const char* hspice_analysis(const hspice_file* file);
+/** For example "hspice-9601-binary", "hspice-2001-ascii", "spice3-binary". */
+const char* hspice_format(const hspice_file* file);
+/** Sweep parameter name, or NULL when the file has no sweep. */
+const char* hspice_sweep_name(const hspice_file* file);
 
-/**
- * Read a SPICE3/ngspice raw file (auto-detects binary/ASCII format).
- *
- * @param filename Path to the raw file (.raw)
- * @param debug    Debug level (DEPRECATED: ignored, use waveform_init_logging)
- * @return         Pointer to result on success, NULL on error
- *
- * @note The caller must free the result using waveform_free().
- * @note The debug parameter is deprecated and ignored since v1.4.0.
- *       Use waveform_init_logging() instead.
- */
-CWaveformResult *waveform_read_raw(const char *filename, int debug);
+/** Number of columns, scale included. */
+size_t hspice_column_count(const hspice_file* file);
+/** Number of tables (sweep points or raw plots). */
+size_t hspice_table_count(const hspice_file* file);
+
+typedef enum hspice_kind {
+    HSPICE_KIND_TIME = 0,
+    HSPICE_KIND_FREQUENCY = 1,
+    HSPICE_KIND_VOLTAGE = 2,
+    HSPICE_KIND_CURRENT = 3,
+    HSPICE_KIND_OTHER = 4
+} hspice_kind;
+
+/** Name, kind, and complexity (0 or 1) of a column; outputs may be NULL. */
+hspice_status hspice_column(const hspice_file* file, size_t id, const char** name,
+                            hspice_kind* kind, int* complex);
+
+/** Finds a column by name: exact first, then ignoring case and a trailing ')'. */
+hspice_status hspice_resolve(const hspice_file* file, const char* name, size_t* id);
+
+/** Exact rows of a table (from the record index, or by decoding the scale). */
+hspice_status hspice_row_count(const hspice_file* file, size_t table, uint64_t* rows);
+
+/** Sweep value of a table; *has_value is 0 when the file has no sweep. */
+hspice_status hspice_sweep_value(const hspice_file* file, size_t table, double* value,
+                                 int* has_value);
+
+/** Rows of a table whose scale lies in [t0, t1]: first row and count. */
+hspice_status hspice_find_rows(const hspice_file* file, size_t table, double t0, double t1,
+                               uint64_t* start, uint64_t* count);
+
+/* ========================================================================== */
+/* Reading values                                                             */
+/* ========================================================================== */
 
 /**
- * Free a waveform result handle.
- *
- * @param result Pointer returned by waveform_read() or waveform_read_raw()
+ * Reads up to `count` rows of real column `id` of `table`, starting at row
+ * `start` (count = UINT64_MAX reads to the end). `capacity` is the size of
+ * `out` in values; *written receives the rows read (or needed).
  */
-void waveform_free(CWaveformResult *result);
+hspice_status hspice_read_f64(const hspice_file* file, size_t table, size_t id, uint64_t start,
+                              uint64_t count, double* out, uint64_t capacity, uint64_t* written);
 
-/* ============================================================================
- * Metadata Accessors
- * ============================================================================
- */
+/** As hspice_read_f64, as floats (64-bit data is rounded). */
+hspice_status hspice_read_f32(const hspice_file* file, size_t table, size_t id, uint64_t start,
+                              uint64_t count, float* out, uint64_t capacity, uint64_t* written);
 
-/** Get the simulation title. */
-const char *waveform_get_title(const CWaveformResult *result);
+/** As hspice_read_f64 for a complex column: `out` holds 2 * capacity doubles
+ *  (re, im per row); capacity and *written count rows. */
+hspice_status hspice_read_c64(const hspice_file* file, size_t table, size_t id, uint64_t start,
+                              uint64_t count, double* out, uint64_t capacity, uint64_t* written);
 
-/** Get the simulation date. */
-const char *waveform_get_date(const CWaveformResult *result);
+/* ========================================================================== */
+/* Streaming                                                                  */
+/* ========================================================================== */
 
-/** Get the scale name (e.g., "TIME", "HERTZ"). */
-const char *waveform_get_scale_name(const CWaveformResult *result);
+typedef struct hspice_stream hspice_stream;
 
-/** Get the analysis type (WAVEFORM_ANALYSIS_*). */
-int waveform_get_analysis_type(const CWaveformResult *result);
-
-/** Get the number of data tables (one per sweep point). */
-int waveform_get_table_count(const CWaveformResult *result);
-
-/** Get the number of variables/signals. */
-int waveform_get_var_count(const CWaveformResult *result);
-
-/** Get the number of data points in the first table. */
-int waveform_get_point_count(const CWaveformResult *result);
-
-/* ============================================================================
- * Variable Accessors
- * ============================================================================
- */
+typedef struct hspice_chunk_info {
+    uint64_t rows;      /* rows in the chunk */
+    size_t table;       /* table the rows belong to */
+    uint64_t first_row; /* row number of the first row within its table */
+    double sweep_value; /* sweep value of the table, or NaN */
+} hspice_chunk_info;
 
 /**
- * Get variable name by index.
- *
- * @param result Result handle
- * @param index  Variable index (0-based)
- * @return       Null-terminated string, or NULL on error
+ * Streams columns ids[0..id_count) (all columns when id_count is 0; the scale
+ * is always included) of `table` (all tables when table is SIZE_MAX),
+ * chunk_rows rows at a time.
  */
-const char *waveform_get_var_name(const CWaveformResult *result, int index);
+hspice_status hspice_stream_open(const hspice_file* file, const size_t* ids, size_t id_count,
+                                 size_t table, uint64_t chunk_rows, hspice_stream** out);
+
+/** Advances to the next chunk; *has_chunk is 0 at the end. */
+hspice_status hspice_stream_next(hspice_stream* stream, int* has_chunk);
+
+/** Describes the current chunk. */
+hspice_status hspice_chunk_info_get(const hspice_stream* stream, hspice_chunk_info* info);
 
 /**
- * Get variable type by index.
- *
- * @param result Result handle
- * @param index  Variable index (0-based)
- * @return       WAVEFORM_VAR_* constant, or -1 on error
+ * Borrows column `id` of the current chunk as doubles: `rows` values, or
+ * 2 * rows interleaved (re, im) for a complex column. Valid until the next
+ * hspice_stream_next or hspice_stream_close.
  */
-int waveform_get_var_type(const CWaveformResult *result, int index);
+hspice_status hspice_chunk_values(const hspice_stream* stream, size_t id, const double** values,
+                                  uint64_t* rows);
 
-/* ============================================================================
- * Sweep Accessors
- * ============================================================================
- */
+/** Closes a stream; NULL is ignored. */
+void hspice_stream_close(hspice_stream* stream);
+
+/* ========================================================================== */
+/* Conversion                                                                 */
+/* ========================================================================== */
 
 /**
- * Check if the result has sweep data.
- *
- * @return 1 if has sweep, 0 otherwise
+ * Converts between HSPICE and SPICE3 raw; the output extension (.raw, or
+ * .trN/.acN/.swN) selects the format. post_version is 9601, 2001, or 2013.
+ * Streams the data; nothing is left at `output` on failure.
  */
-int waveform_has_sweep(const CWaveformResult *result);
-
-/**
- * Get the sweep parameter name.
- *
- * @return Null-terminated string, or NULL if no sweep
- */
-const char *waveform_get_sweep_param(const CWaveformResult *result);
-
-/**
- * Get the sweep value for a specific table.
- *
- * @param result      Result handle
- * @param table_index Table index (0-based)
- * @return            Sweep value, or 0.0 on error
- */
-double waveform_get_sweep_value(const CWaveformResult *result, int table_index);
-
-/* ============================================================================
- * Data Accessors
- * ============================================================================
- */
-
-/**
- * Get the length of data for a variable.
- *
- * @param result      Result handle
- * @param table_index Table index (0-based)
- * @param var_index   Variable index (0-based)
- * @return            Number of data points, or 0 on error
- */
-int waveform_get_data_length(const CWaveformResult *result, int table_index,
-                             int var_index);
-
-/**
- * Check if data is complex.
- *
- * @return 1 if complex, 0 if real, -1 on error
- */
-int waveform_is_complex(const CWaveformResult *result, int table_index,
-                        int var_index);
-
-/**
- * Get real data for a variable.
- *
- * @param result      Result handle
- * @param table_index Table index (0-based)
- * @param var_index   Variable index (0-based)
- * @param out_buffer  Output buffer for values
- * @param max_count   Maximum number of values to copy
- * @return            Number of values copied, or -1 on error
- */
-int waveform_get_real_data(const CWaveformResult *result, int table_index,
-                           int var_index, double *out_buffer, int max_count);
-
-/**
- * Get complex data for a variable (separate real and imaginary arrays).
- *
- * @param result      Result handle
- * @param table_index Table index (0-based)
- * @param var_index   Variable index (0-based)
- * @param out_real    Output buffer for real parts
- * @param out_imag    Output buffer for imaginary parts
- * @param max_count   Maximum number of complex values to copy
- * @return            Number of values copied, or -1 on error
- */
-int waveform_get_complex_data(const CWaveformResult *result, int table_index,
-                              int var_index, double *out_real, double *out_imag,
-                              int max_count);
-
-/* ============================================================================
- * Streaming API
- * ============================================================================
- */
-
-/**
- * Open a file for streaming read.
- *
- * @param filename   Path to the waveform file
- * @param chunk_size Minimum points per chunk
- * @param debug      Debug level (DEPRECATED: ignored, use
- * waveform_init_logging)
- * @return           Stream handle, or NULL on error
- */
-CWaveformStream *waveform_stream_open(const char *filename, int chunk_size,
-                                      int debug);
-
-/** Close a streaming reader. */
-void waveform_stream_close(CWaveformStream *stream);
-
-/**
- * Read the next chunk.
- *
- * @return 1 if success, 0 if EOF, -1 on error
- */
-int waveform_stream_next(CWaveformStream *stream);
-
-/** Get the current chunk's point count. */
-int waveform_stream_get_chunk_size(const CWaveformStream *stream);
-
-/**
- * Get the current chunk's time range.
- *
- * @param stream    Stream handle
- * @param out_start Output for start time
- * @param out_end   Output for end time
- * @return          0 on success, -1 on error
- */
-int waveform_stream_get_time_range(const CWaveformStream *stream,
-                                   double *out_start, double *out_end);
-
-/**
- * Get signal data from the current chunk.
- *
- * @param stream      Stream handle
- * @param signal_name Name of the signal
- * @param out_buffer  Output buffer for values
- * @param max_count   Maximum number of values to copy
- * @return            Number of values copied, or -1 on error
- */
-int waveform_stream_get_signal_data(const CWaveformStream *stream,
-                                    const char *signal_name, double *out_buffer,
-                                    int max_count);
-
-/* ============================================================================
- * Legacy API Aliases (for backward compatibility)
- * ============================================================================
- */
-
-#define hspice_read waveform_read
-#define hspice_result_free waveform_free
+hspice_status hspice_convert(const char* input, const char* output, int post_version);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* WAVEFORM_PARSER_H */
+#endif /* HSPICE_TR0_PARSER_H */
