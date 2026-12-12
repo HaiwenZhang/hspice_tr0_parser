@@ -468,37 +468,43 @@ fn planned<'a>(columns: &'a mut [Option<Column>], entry: &PlanEntry) -> Result<&
 /// Plan entries [`decode_f32_quad`] decodes together.
 pub(crate) const QUAD: usize = 4;
 
-/// Whether `entries` are [`QUAD`] real single-precision fields that lie
-/// side by side in the row, in order, each decoded to single precision.
-pub(crate) fn is_f32_quad(entries: &[PlanEntry]) -> bool {
-    let Some(first) = entries.first() else {
-        return false;
-    };
-    entries.len() == QUAD
+/// The output type when `entries` are [`QUAD`] real single-precision
+/// fields that lie side by side in the row, in order, all decoded to the
+/// same real type; `None` otherwise.
+pub(crate) fn f32_quad_dtype(entries: &[PlanEntry]) -> Option<DType> {
+    let first = entries.first()?;
+    let adjacent = entries.len() == QUAD
+        && matches!(first.dtype, DType::F32 | DType::F64)
         && entries.iter().enumerate().all(|(index, entry)| {
             entry.field.prim == Prim::F32
                 && !entry.field.complex
-                && entry.dtype == DType::F32
+                && entry.dtype == first.dtype
                 && entry.field.offset == first.field.offset + 4 * index
-        })
+        });
+    adjacent.then_some(first.dtype)
 }
 
 /// Decodes the [`QUAD`] adjacent single-precision fields at `offset` of
 /// every row of `rows` into `outs`. Each row's 16 bytes are read once,
 /// which is about 1.7 times as fast as one pass over the rows per field.
-pub(crate) fn decode_f32_quad(
+pub(crate) fn decode_f32_quad<T: From<f32>>(
     layout: &RowLayout,
     rows: &[u8],
     offset: usize,
-    outs: [&mut [f32]; QUAD],
+    outs: [&mut [T]; QUAD],
 ) {
     match layout.endian {
-        Endian::Little => f32_quad::<Le>(rows, layout.row_bytes, offset, outs),
-        Endian::Big => f32_quad::<Be>(rows, layout.row_bytes, offset, outs),
+        Endian::Little => f32_quad::<Le, T>(rows, layout.row_bytes, offset, outs),
+        Endian::Big => f32_quad::<Be, T>(rows, layout.row_bytes, offset, outs),
     }
 }
 
-fn f32_quad<O: Order>(rows: &[u8], row_bytes: usize, offset: usize, outs: [&mut [f32]; QUAD]) {
+fn f32_quad<O: Order, T: From<f32>>(
+    rows: &[u8],
+    row_bytes: usize,
+    offset: usize,
+    outs: [&mut [T]; QUAD],
+) {
     let [first, second, third, fourth] = outs;
     let rows = rows.chunks_exact(row_bytes);
     for ((((row, first), second), third), fourth) in
@@ -507,17 +513,17 @@ fn f32_quad<O: Order>(rows: &[u8], row_bytes: usize, offset: usize, outs: [&mut 
         let bytes: [u8; 4 * QUAD] = field(row, offset);
         let (words, _) = bytes.as_chunks::<4>();
         if let [a, b, c, d] = words {
-            *first = O::f32(*a);
-            *second = O::f32(*b);
-            *third = O::f32(*c);
-            *fourth = O::f32(*d);
+            *first = T::from(O::f32(*a));
+            *second = T::from(O::f32(*b));
+            *third = T::from(O::f32(*c));
+            *fourth = T::from(O::f32(*d));
         }
     }
 }
 
-/// Decodes rows `rows` of every planned column into the matching views of
-/// `outs`, which hold one view per plan entry, decoding runs of
-/// [`is_f32_quad`] entries together.
+/// Decodes rows `range` of every planned column into the matching views of
+/// `outs`, which hold one view per plan entry, decoding runs of entries
+/// that [`f32_quad_dtype`] accepts together.
 ///
 /// # Errors
 ///
@@ -531,12 +537,9 @@ pub(crate) fn decode_views(
 ) -> Result<()> {
     let mut at = 0;
     while let Some(entry) = plan.get(at) {
-        if plan.get(at..at + QUAD).is_some_and(is_f32_quad) {
-            if let Some(views) = outs
-                .get_mut(at..at + QUAD)
-                .and_then(|views| f32_views(views, &range))
-            {
-                decode_f32_quad(layout, rows, entry.field.offset, views);
+        let quad = plan.get(at..at + QUAD).and_then(f32_quad_dtype);
+        if let (Some(_), Some(views)) = (quad, outs.get_mut(at..at + QUAD)) {
+            if decode_quad_views(layout, rows, entry.field.offset, views, &range) {
                 at += QUAD;
                 continue;
             }
@@ -552,22 +555,47 @@ pub(crate) fn decode_views(
     Ok(())
 }
 
-/// Rows `range` of [`QUAD`] single-precision views, or `None` when they
-/// are not all single precision or are too short.
-fn f32_views<'v>(
-    views: &'v mut [ColumnMut<'_>],
+/// Decodes rows `range` of [`QUAD`] views of one real type together;
+/// `false` when the views are of mixed or complex types or too short.
+fn decode_quad_views(
+    layout: &RowLayout,
+    rows: &[u8],
+    offset: usize,
+    views: &mut [ColumnMut<'_>],
     range: &std::ops::Range<usize>,
-) -> Option<[&'v mut [f32]; QUAD]> {
-    let [ColumnMut::F32(first), ColumnMut::F32(second), ColumnMut::F32(third), ColumnMut::F32(fourth)] =
-        views
-    else {
-        return None;
+) -> bool {
+    let quad = match views {
+        [ColumnMut::F32(first), ColumnMut::F32(second), ColumnMut::F32(third), ColumnMut::F32(fourth)] => {
+            sub_views(
+                [&mut **first, &mut **second, &mut **third, &mut **fourth],
+                range,
+            )
+            .map(|outs| decode_f32_quad(layout, rows, offset, outs))
+        }
+        [ColumnMut::F64(first), ColumnMut::F64(second), ColumnMut::F64(third), ColumnMut::F64(fourth)] => {
+            sub_views(
+                [&mut **first, &mut **second, &mut **third, &mut **fourth],
+                range,
+            )
+            .map(|outs| decode_f32_quad(layout, rows, offset, outs))
+        }
+        _ => None,
     };
+    quad.is_some()
+}
+
+/// Rows `range` of each of [`QUAD`] views, or `None` when one is too short.
+fn sub_views<'v, T>(
+    views: [&'v mut [T]; QUAD],
+    range: &std::ops::Range<usize>,
+) -> Option<[&'v mut [T]; QUAD]> {
+    let [first, second, third, fourth] = views;
+    // Each view is moved into `get_mut`, so the parts keep its lifetime.
     Some([
-        first.get_mut(range.clone())?,
-        second.get_mut(range.clone())?,
-        third.get_mut(range.clone())?,
-        fourth.get_mut(range.clone())?,
+        <[T]>::get_mut(first, range.clone())?,
+        <[T]>::get_mut(second, range.clone())?,
+        <[T]>::get_mut(third, range.clone())?,
+        <[T]>::get_mut(fourth, range.clone())?,
     ])
 }
 
